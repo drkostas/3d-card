@@ -2,6 +2,7 @@
 
 ## 0.19.0
 
+- **Fix: `footing.sheet` works with manifold3d 4.** manifold3d 4.0.0 removed `FillRule`, and the sheet asked for the even-odd rule by name, so every sheet failed with an ImportError. Each outline is now turned counter-clockwise and each hole clockwise before the cross-section is made, which the positive rule (the only one in 4, and the default in 3) fills the same way. Checked on 3.5.3 and 4.0.0: a 10 mm square with a 4 mm hole extrudes to the same closed 168 mm3 on both.
 - **`slicecheck.overhangs` reads every layer for lines printed over air.** `in_air` reads the first 12 layers for a card's footing, and it counts a line as held when any lower layer printed near it at any height. So a ledge over a hollow passed, because the hollow's floor was printed earlier, and a ledge above layer 12 was never read. `overhangs(gcode)` compares each layer only with the two layers right under it, over every layer, and returns each patch of at least 1 mm2 with its place and height, largest first. Two layers is the default, so a part one empty layer over a `footing.sheet` still counts as held. Bridges are left out, as in `in_air`. On a two-colour card it found the ledge inside four wheels at 4.0 mm (about 17 mm2 each) and two tubes that started 6.6 mm up with nothing under them (about 26 mm2 each), all of which printed loose loops, while `in_air` read nothing there. `check` reports it as `overhangs` when `overhang_max_mm2` is given, and fails the slice when any one patch is larger.
 
 ## 0.18.0
