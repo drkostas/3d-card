@@ -214,6 +214,64 @@ def in_air(gcode: str, layers: int = 12, line_w: float = 0.42, res: float = 0.2,
     return {"per_layer_mm2": per, "total_mm2": round(float(sum(per)), 1), "where": where[:20]}
 
 
+def overhangs(gcode: str, lookback: int = 2, line_w: float = 0.42, res: float = 0.2,
+              skip=BRIDGES, min_mm2: float = 1.0) -> list:
+    """Every patch of every layer printed with nothing under it, read from the G-code.
+
+    `in_air` reads the first layers for a card's footing, and it counts a line as held when any
+    lower layer printed near it at any height. That misses a ledge over a hollow, because the
+    hollow's floor was printed earlier, and anything above its window. This reading compares each
+    layer only with the `lookback` layers right under it, over every layer. Two is the default, so
+    a part that starts one empty layer over a peel-off sheet (the usual gap above a support) still
+    counts as held, while a ledge, a lip or a tube that starts in mid air does not. Bridges are left
+    out (`skip`), since the slicer lays them over air on purpose.
+
+    Returns the patches of at least `min_mm2` as dicts {x, y, z, mm2}, largest first."""
+    from scipy import ndimage
+    every, feats = {}, {}
+    toolpath(gcode, every, feats)
+    zs = sorted(every)
+    if len(zs) < 2:
+        return []
+    allseg = np.vstack([np.asarray(every[z], float).reshape(-1, 4) for z in zs])
+    lo = np.minimum(allseg[:, :2], allseg[:, 2:]).min(axis=0) - 2.0
+    hi = np.maximum(allseg[:, :2], allseg[:, 2:]).max(axis=0) + 2.0
+    shape = (int((hi[1] - lo[1]) / res) + 1, int((hi[0] - lo[0]) / res) + 1)
+    grow = max(0, int(round(line_w / 2.0 / res)))
+    reach = max(1, int(round(line_w / res)))
+
+    def lay(segs):
+        g = np.zeros(shape, bool)
+        for x0, y0, x1, y1 in segs:
+            n = max(2, int(np.hypot(x1 - x0, y1 - y0) / (res / 2.0)) + 1)
+            xs = ((np.linspace(x0, x1, n) - lo[0]) / res).astype(int)
+            ys = ((np.linspace(y0, y1, n) - lo[1]) / res).astype(int)
+            g[ys, xs] = True
+        return ndimage.binary_dilation(g, iterations=grow) if grow else g
+
+    recent = [lay(every[zs[0]])]
+    out = []
+    for z in zs[1:]:
+        segs = every[z]
+        f = feats.get(z, [""] * len(segs))
+        held = np.logical_or.reduce(recent)
+        counted = lay([sg for sg, ft in zip(segs, f) if ft not in skip])
+        air = counted & ~ndimage.binary_dilation(held, iterations=reach)
+        if air.any():
+            lab, n = ndimage.label(ndimage.binary_dilation(air, iterations=reach))
+            for i in range(1, n + 1):
+                cells = (lab == i) & air
+                a = float(cells.sum()) * res * res
+                if a >= min_mm2:
+                    ys, xs = np.nonzero(cells)
+                    out.append({"x": round(float(xs.mean() * res + lo[0]), 1),
+                                "y": round(float(ys.mean() * res + lo[1]), 1),
+                                "z": round(float(z), 2), "mm2": round(a, 1)})
+        recent = (recent + [lay(segs)])[-max(1, int(lookback)):]
+    out.sort(key=lambda p: -p["mm2"])
+    return out
+
+
 #: two variants of a test closer than this in every printed size are one variant
 SAME_PRINT_MM = 0.1
 
@@ -517,7 +575,7 @@ def part_at(placed: dict, x: float, y: float):
 
 
 def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
-          air_max_mm2: float | None = None) -> dict:
+          air_max_mm2: float | None = None, overhang_max_mm2: float | None = None) -> dict:
     """Read a slice against its card: settings, plate, first layer, islands and brims.
 
     `sliced` is `read_3mf`'s result and `card` the mesh as it lies on the plate in the G-code's
@@ -528,6 +586,9 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
 
     `in_air` is always read (see `in_air`). With `air_max_mm2` the slice fails when its first layers
     print more than that much with nothing under it.
+
+    With `overhang_max_mm2` every layer is read too (see `overhangs`), and the slice fails when any
+    one patch prints more than that with nothing in the two layers under it.
 
     A brim is wanted unless the overrides ask for `brim_type` `no_brim` or the brim width is 0. When
     it is wanted, every island needs a brim ring and the first layer has to be the largest. When it
@@ -585,7 +646,14 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
     air = in_air(gcode)
     air["max_mm2"] = air_max_mm2
     air["ok"] = air_max_mm2 is None or air["total_mm2"] <= air_max_mm2
+    over = None
+    if overhang_max_mm2 is not None:
+        patches = overhangs(gcode)
+        largest = patches[0]["mm2"] if patches else 0.0
+        over = {"max_mm2": overhang_max_mm2, "largest_mm2": largest, "ok": largest <= overhang_max_mm2,
+                "over_bar": [p for p in patches if p["mm2"] > overhang_max_mm2][:20], "patches": len(patches)}
     ok = (all(v["ok"] for v in landed.values()) and bed["ok"] and brim_ok and size_ok and air["ok"]
+          and (over is None or over["ok"])
           and all(i["first_layer_moves"] > 0 and (i["brim"] or not brim_wanted) for i in out_islands)
           and bool(out_islands))
     return {"ok": bool(ok), "time_s": float(pred.group(1)) if pred else None,
@@ -595,7 +663,7 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
             "first_layer_is_largest": first_is_largest, "brim_wanted": brim_wanted,
             "brim_lines": len(brim), "settings": landed, "bed": bed,
             "islands": out_islands, "lined_up": bool(size_ok), "shift_mm": shift, "slicer_warnings": warnings,
-            "per_layer_mm": [round(v, 1) for v in per_layer], "in_air": air}
+            "per_layer_mm": [round(v, 1) for v in per_layer], "in_air": air, "overhangs": over}
 
 
 def coverage(card, sliced, shift, line_w=0.42, step=5):
