@@ -231,3 +231,53 @@ def test_low_undersides_are_left_to_the_sheet_and_a_flat_part_gets_nothing():
     slab.apply_translation([30, 0, 1.5])
     ps, _info = F.props([ball, slab])
     assert ps == []
+
+
+def test_a_roof_inside_a_bore_open_to_the_plate_is_a_bridge_and_gets_no_prop():
+    # a wheel lying with its bore open downward: a ring with a roof 4 mm up
+    outer = trimesh.creation.cylinder(radius=5, height=6)
+    outer.apply_translation([0, 0, 3])
+    bore = trimesh.creation.cylinder(radius=3.5, height=4)
+    bore.apply_translation([0, 0, 2 - 0.01])
+    wheel = trimesh.boolean.difference([outer, bore])
+    ps, info = F.props([wheel])
+    assert ps == [], info
+    roof = [r for r in info if abs(r["z_mm"] - 4.0) < 0.3]
+    assert roof and roof[0].get("bridged", 0) >= F.PROP_BRIDGED, info
+
+
+def test_a_sliver_too_thin_to_print_gets_no_prop():
+    wall = trimesh.creation.box(extents=[2, 20, 16])
+    wall.apply_translation([0, 0, 8])
+    lip = trimesh.creation.box(extents=[0.6, 10, 2])        # 0.6 mm wide, starting 6 mm up
+    lip.apply_translation([1.3 + F.PROP_GAP_XY, 0, 7])
+    body = trimesh.boolean.union([wall, lip])
+    ps, _info = F.props([body])
+    assert all(min(p.extents[:2]) >= F.PROP_MIN_LINES * 0.42 - 1e-6 for p in ps), [p.extents for p in ps]
+
+
+def test_a_roof_and_a_floating_tube_at_one_height_are_judged_apart():
+    outer = trimesh.creation.cylinder(radius=5, height=6.4 + 2)
+    outer.apply_translation([30, 0, (6.4 + 2) / 2])
+    bore = trimesh.creation.cylinder(radius=3.5, height=6.4)
+    bore.apply_translation([30, 0, 3.2 - 0.01])
+    cup = trimesh.boolean.difference([outer, bore])          # its roof is 6.4 mm up, held at its edge
+    tube = _tube_on_a_wall()                                  # its bottom is 6.4 mm up, in mid air
+    ps, info = F.props([tube, cup])
+    assert len(ps) == 1 and float(ps[0].bounds[1][0]) < 20, [p.bounds for p in ps]
+    assert any(r.get("bridged") for r in info if r["mesh"] == 1), info
+
+
+def test_a_prop_too_slender_to_stand_is_left_out_and_reported():
+    wall = trimesh.creation.box(extents=[2, 20, 20])
+    wall.apply_translation([0, 0, 10])
+    ledge = trimesh.creation.box(extents=[1.4, 3, 2])        # 1.4 mm wide, 14 mm up
+    ledge.apply_translation([1.0 + 0.7, 0, 15])
+    body = trimesh.boolean.union([wall, ledge])
+    ps, info = F.props([body], gap_xy=0.0)
+    assert ps == [] and any(r.get("too_slender") for r in info), info
+    # the same ledge 4 mm up is short enough to prop
+    low = trimesh.creation.box(extents=[1.4, 3, 2])
+    low.apply_translation([1.0 + 0.7, 0, 5])
+    ps, info = F.props([trimesh.boolean.union([wall, low])], gap_xy=0.0, above=2.0)
+    assert len(ps) == 1, info
