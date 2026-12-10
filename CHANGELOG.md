@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.21.0
+
+- **The fit card prints each piece in the direction a kit's card will print it.** A fit holds only in the direction it was found in. A socket opening up has its rim inside one layer, drawn to about 0.01 mm. A socket opening to the side crosses the layers, which step by a whole layer height (0.2 mm, about three times a 0.07 mm rim grip). A ball standing on its neck has its layer lines across the stem, the weakest way to print a stem. On one full card only 3 of 12 joints printed the way the fit card had printed them, and the others came out loose or broke. `FitCardSpec` takes `socket_dir` ("up" or "side"), `ball_dir` ("lying" or "standing"), `peg_dir` ("standing" or "lying") and `hole_dir` ("up" or "side"), each defaulting to the direction it printed in before. A side socket uses a square block, so it rests on a flat face. A standing ball sits on an upright stub with a disc under it. A lying peg comes out of the side of a low block on a flat sole. Each piece's info says its direction, and an unknown direction is refused.
+
 ## 0.20.0
 
 - **`threemf.write` takes modifier and support shapes.** A part can carry a fourth item, `{"kind": ..., "settings": {...}}`. A "modifier" changes slicer settings inside its shape, so `{"sparse_infill_density": "100%"}` prints a region solid (a socket whose slits would otherwise sit on loose infill, say). "support_enforcer" and "support_blocker" are written as well, though a slicer builds support in an enforcer only when support is on for the whole object. Only parts of kind "part" print and decide where the object sits on the plate. Sliced in a block with a 100% modifier sphere, the layer through the sphere's middle printed solid infill inside it and sparse infill outside it.

@@ -91,6 +91,16 @@ class FitCardSpec:
     nozzle: Nozzle = DEFAULT_NOZZLE
     label_height: float = 4.0     # the smallest label; it grows to two lines of the nozzle
     tab_thickness: float = 1.6
+    #: which way each piece prints. A fit holds only in the direction it was found in: a socket
+    #: opening up has its rim inside one layer, drawn to about 0.01 mm, while a socket opening to the
+    #: side crosses the layers, which step by a whole layer height. So a kit's joints are tested the
+    #: way they lie on its card. "up" or "side" for a socket and a hole, "lying" or "standing" for a
+    #: ball (on its side on a flat sole, or on its neck on top of an upright stub), "standing" or
+    #: "lying" for a peg.
+    socket_dir: str = "up"
+    ball_dir: str = "lying"
+    peg_dir: str = "standing"
+    hole_dir: str = "up"
 
 
 def _labelled(spec, body, text, at_xy, along=0.0):
@@ -165,7 +175,11 @@ def socket_geometry(spec, size, letter):
     at = np.array([0.0, 0.0, zc + J.ball_reach(size)])
     axis = np.array([0.0, 0.0, -1.0])
     r = R + gap + spec.socket_wall + 0.6
-    blk = trimesh.creation.cylinder(radius=r, height=H, sections=64)
+    if spec.socket_dir == "side":
+        # a square block, so on its side it rests on a flat face, not a round one
+        blk = trimesh.creation.box(extents=[2 * r, 2 * r, H])
+    else:
+        blk = trimesh.creation.cylinder(radius=r, height=H, sections=64)
     blk.apply_translation([0, 0, H / 2.0])
     blk = blk.difference(J.female("ball", size, axis, at, gap=gap, grip=grip, wall=spec.socket_wall))
     ridge = float(spec.fits[letter][2]) if len(spec.fits[letter]) > 2 else 0.0
@@ -177,9 +191,30 @@ def socket_geometry(spec, size, letter):
     return blk, at, axis, r, info
 
 
+def _dirs(spec):
+    for k, ok in (("socket_dir", ("up", "side")), ("hole_dir", ("up", "side")),
+                  ("ball_dir", ("lying", "standing")), ("peg_dir", ("standing", "lying"))):
+        if getattr(spec, k) not in ok:
+            raise ValueError(f"{k} is one of {ok}, not {getattr(spec, k)!r}")
+
+
+def _to_side(m):
+    """The piece turned so what pointed up points along +y, lying on the plate."""
+    m = m.copy()
+    m.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    m.apply_translation([0.0, 0.0, -float(m.bounds[0][2])])
+    return m
+
+
 def socket(spec, size, letter):
-    """A block standing on the plate, its ball socket opening upward, and its label."""
+    """A block on the plate with its ball socket opening upward, or to the side (`socket_dir`), and
+    its label."""
+    _dirs(spec)
     blk, _at, _axis, r, info = socket_geometry(spec, size, letter)
+    info = dict(info, direction=spec.socket_dir)
+    if spec.socket_dir == "side":
+        blk = _to_side(blk)
+        return _labelled(spec, blk, f"{size:g}{letter}", (r - 0.5, float(blk.bounds[1][1]) / 2.0)), info
     return _labelled(spec, blk, f"{size:g}{letter}", (r - 0.5, 0.0)), info
 
 
@@ -189,9 +224,24 @@ def ball_centre(spec, size):
 
 
 def ball(spec, size, num):
-    """A ball on its side at the end of a limb stub, with a flat sole under both and its label behind."""
+    """A ball on its side at the end of a limb stub, with a flat sole under both and its label behind,
+    or with `ball_dir` "standing" on its neck on top of an upright stub."""
+    _dirs(spec)
     neck = J.ball_neck(size) + spec.necks[num]
     R = size / 2.0
+    if spec.ball_dir == "standing":
+        rs = (neck + spec.stub_extra) / 2.0
+        L = spec.stub_length
+        m = J.male("ball", size, (0.0, 0.0, 1.0), (0.0, 0.0, L), neck=neck, backset=2.0)
+        stub = trimesh.creation.cylinder(radius=rs, height=L, sections=48)
+        stub.apply_translation([0.0, 0.0, L / 2.0])
+        # a disc under the stub, so a thin upright stub has a first layer to stand on
+        foot = trimesh.creation.cylinder(radius=max(2.0 * rs, 4.0), height=spec.tab_thickness, sections=48)
+        foot.apply_translation([0.0, 0.0, spec.tab_thickness / 2.0])
+        body = trimesh.boolean.union([m, stub, foot])
+        body = _labelled(spec, body, f"{size:g}-{num}", (max(2.0 * rs, 4.0) - 0.5, 0.0))
+        return body, {"neck": round(neck, 2), "stub": round(2 * rs, 2), "reach": round(J.ball_reach(size), 2),
+                      "direction": "standing"}
     zc = R - spec.sole
     m = J.male("ball", size, (1.0, 0.0, 0.0), (0.0, 0.0, zc), neck=neck, backset=2.0)
     rs = (neck + spec.stub_extra) / 2.0
@@ -206,17 +256,34 @@ def ball(spec, size, num):
     floor.apply_translation([0, 0, -25.0])
     body = body.difference(floor)
     body = _labelled(spec, body, f"{size:g}-{num}", (-L + 0.5, 0.0), along=np.pi)
-    return body, {"neck": round(neck, 2), "stub": round(2 * rs, 2), "reach": round(J.ball_reach(size), 2)}
+    return body, {"neck": round(neck, 2), "stub": round(2 * rs, 2), "reach": round(J.ball_reach(size), 2),
+                  "direction": "lying"}
 
 
 def peg(spec, num):
-    """A peg standing on a small base, and its label."""
+    """A peg standing on a small base, or with `peg_dir` "lying" along the plate on a flat sole out of
+    the side of a low block, and its label."""
+    _dirs(spec)
     h = spec.pegs[num]
+    if spec.peg_dir == "lying":
+        r = spec.peg_d / 2.0
+        top = 2 * r - spec.sole
+        blk = trimesh.creation.box(extents=[9.0, 9.0, top])
+        blk.apply_translation([-4.5, 0.0, top / 2.0])
+        pin = trimesh.creation.cylinder(radius=r, height=h, sections=48)
+        pin.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+        pin.apply_translation([h / 2.0, 0.0, r - spec.sole])
+        body = trimesh.boolean.union([blk, pin])
+        floor = trimesh.creation.box(extents=[60, 60, 20])
+        floor.apply_translation([0, 0, -10.0])
+        body = body.difference(floor)
+        return _labelled(spec, body, f"P{num}", (-9.0, 0.0), along=np.pi), {"height": h, "direction": "lying"}
     base = trimesh.creation.box(extents=[9.0, 9.0, 2.0])
     base.apply_translation([0, 0, 1.0])
     pin = trimesh.creation.cylinder(radius=spec.peg_d / 2.0, height=h, sections=48)
     pin.apply_translation([0, 0, 2.0 + h / 2.0])
-    return _labelled(spec, trimesh.boolean.union([base, pin]), f"P{num}", (4.0, 0.0)), {"height": h}
+    return _labelled(spec, trimesh.boolean.union([base, pin]), f"P{num}", (4.0, 0.0)), {"height": h,
+                                                                                       "direction": "standing"}
 
 
 def hole(spec, num):
@@ -224,11 +291,17 @@ def hole(spec, num):
     clear = spec.holes[num]
     d = spec.peg_d + clear
     depth = spec.hole_depth
+    _dirs(spec)
     blk = trimesh.creation.box(extents=[10.0, 10.0, depth + 1.2])
     blk.apply_translation([0, 0, (depth + 1.2) / 2.0])
     h = trimesh.creation.cylinder(radius=d / 2.0, height=depth + 1.0, sections=48)
     h.apply_translation([0, 0, 1.2 + (depth + 1.0) / 2.0])
-    return _labelled(spec, blk.difference(h), f"H{num}", (4.5, 0.0)), {"clearance": clear, "hole_d": round(d, 2)}
+    info = {"clearance": clear, "hole_d": round(d, 2), "direction": spec.hole_dir}
+    body = blk.difference(h)
+    if spec.hole_dir == "side":
+        side = _to_side(body)
+        return _labelled(spec, side, f"H{num}", (4.5, float(side.bounds[1][1]) / 2.0)), info
+    return _labelled(spec, body, f"H{num}", (4.5, 0.0)), info
 
 
 def tube(spec, name):

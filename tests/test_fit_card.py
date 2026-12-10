@@ -114,3 +114,39 @@ def test_a_bore_must_have_a_size():
     import pytest
     with pytest.raises(ValueError):
         FC.bore_size((5.1, 0.0))
+
+
+def _dir_spec(**kw):
+    return FC.FitCardSpec(ball_sizes=(5.0,), fits={"A": (0.10, 0.07)}, grip_mm=True, necks={"2": 0.6},
+                          pegs={"1": 5.0}, holes={"1": 0.4}, **kw)
+
+
+def test_each_direction_prints_as_one_watertight_solid_on_the_plate():
+    for kw in ({}, {"socket_dir": "side", "ball_dir": "standing", "peg_dir": "lying", "hole_dir": "side"}):
+        pieces, info = FC.build(_dir_spec(**kw))
+        for n, m in pieces.items():
+            assert m.is_watertight and len(m.split(only_watertight=False)) == 1, (kw, n)
+            assert abs(float(m.bounds[0][2])) < 1e-6, (kw, n)
+        assert info["socket 5A"]["direction"] == kw.get("socket_dir", "up")
+        assert info["ball 5-2"]["direction"] == kw.get("ball_dir", "lying")
+
+
+def test_a_side_socket_opens_along_the_plate_and_a_standing_ball_points_up():
+    spec = _dir_spec(socket_dir="side", ball_dir="standing")
+    pieces, _info = FC.build(spec)
+    s = pieces["socket 5A"]
+    # the mouth faces +y at the block's far end, so a line along y through the cavity's centre is open there
+    blk, _at, _axis, r, _i = FC.socket_geometry(spec, 5.0, "A")
+    far = float(blk.bounds[1][2])
+    assert not s.contains([[0.0, far - 0.2, r]])[0]          # in the mouth
+    assert s.contains([[r - 0.4, far - 0.2, r]])[0]           # in the wall beside it
+    b = pieces["ball 5-2"]
+    top = float(b.bounds[1][2])
+    assert top > spec.stub_length + 4.0                       # the ball sits on top of the stub
+    assert b.contains([[0.0, 0.0, top - 2.5]])[0]             # the ball's centre is above the stub's axis
+
+
+def test_an_unknown_direction_is_refused():
+    import pytest
+    with pytest.raises(ValueError, match="socket_dir"):
+        FC.build(_dir_spec(socket_dir="down"))
