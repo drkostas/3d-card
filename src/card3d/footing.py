@@ -264,8 +264,17 @@ PROP_GAP_XY = 0.3
 PROP_ABOVE = 2.0
 
 
+#: how much of an underside's edge has to sit on material just below for the slicer to bridge it
+PROP_BRIDGED = 0.7
+#: the narrowest prop, in lines of the nozzle: a thinner column does not print as a column
+PROP_MIN_LINES = 2
+#: the tallest prop for its narrowest width: a taller one sways under the nozzle and falls
+PROP_MAX_SLENDER = 8.0
+
+
 def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_mm2: float = PROP_MIN_MM2,
-          above: float = PROP_ABOVE, flat: float = 0.9, layer: float = 0.2):
+          above: float = PROP_ABOVE, flat: float = 0.9, layer: float = 0.2, bridged: float = PROP_BRIDGED,
+          line_w: float = 0.42):
     """Columns from the plate up to every flat underside of the card that has open air below it.
 
     A part can start in mid air: a tube on the side of a part lying down, a ledge sticking out. Its
@@ -280,8 +289,17 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
     no prop: nothing can reach it from the plate. Returns `(props, info)`, the columns as meshes in
     the meshes' frame, and for each underside its height, its area and how much of it a prop holds
     (`held`), so an underside no prop can reach is reported rather than left silently in the air.
+
+    ⛔ A ROOF IS A BRIDGE, NOT A PLACE FOR A PROP. A wheel lying with its bore open to the plate has
+    a roof inside the bore that a column could reach, and a prop there would fill the bore for
+    good. An underside whose edge sits on material just below it for at least `bridged` of its
+    length is held at its edge, so the slicer lays it as a bridge; it is reported as `bridged` and
+    gets no prop. A column narrower than `PROP_MIN_LINES` lines of `line_w` is left out too, since
+    it would not print as a column, and so is one taller than `PROP_MAX_SLENDER` times its
+    narrowest width (`too_slender` in the info), which sways under the nozzle, and one that is not a
+    closed solid.
     """
-    from shapely.ops import unary_union
+    from shapely.ops import polylabel, unary_union
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     rel = [m.copy().apply_translation([0.0, 0.0, -z0]) for m in meshes]
     out, info = [], []
@@ -294,25 +312,49 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
         for b in sorted(set(bands.tolist())):
             faces = sel[bands == b]
             tris = [Polygon(t[:, :2]).buffer(0) for t in m.triangles[faces]]
-            foot = unary_union([t for t in tris if not t.is_empty])
-            if foot.area < min_mm2:
-                continue
+            whole = unary_union([t for t in tris if not t.is_empty])
             z = float(np.min(m.triangles[faces][:, :, 2]))
             top = z - gap_z
-            room = foot
-            for k in np.arange(layer / 2.0, top, layer * 2.0):
-                below = unary_union([_cut(o, float(k)) for o in rel])
-                if not below.is_empty:
-                    room = room.difference(below.buffer(gap_xy))
-                if room.is_empty:
-                    break
-            pieces = [g for g in getattr(room, "geoms", [room]) if not g.is_empty and g.area >= min_mm2]
-            held = sum(g.area for g in pieces)
-            info.append({"mesh": idx, "z_mm": round(z, 2), "area_mm2": round(float(foot.area), 1),
-                         "held_mm2": round(float(held), 1)})
-            for g in pieces:
-                col = _extrude(g, top)
-                if col is not None:
-                    col.apply_translation([0.0, 0.0, z0])
-                    out.append(col)
+            under = unary_union([_cut(o, z - 2.0 * layer) for o in rel])
+            # each separate underside at this height is judged on its own: a roof inside one part
+            # and a ledge beside another can share a height and nothing else
+            for foot in getattr(whole, "geoms", [whole]):
+                if foot.is_empty or foot.area < min_mm2:
+                    continue
+                edge = foot.buffer(line_w).difference(foot)
+                on = float(edge.intersection(under).area) / max(float(edge.area), 1e-9)
+                if on >= bridged:
+                    info.append({"mesh": idx, "z_mm": round(z, 2), "area_mm2": round(float(foot.area), 1),
+                                 "held_mm2": 0.0, "bridged": round(on, 2)})
+                    continue
+                room = foot
+                for k in np.arange(layer / 2.0, top, layer * 2.0):
+                    below = unary_union([_cut(o, float(k)) for o in rel])
+                    if not below.is_empty:
+                        room = room.difference(below.buffer(gap_xy))
+                    if room.is_empty:
+                        break
+                # an opening by half the narrowest width drops slivers a nozzle cannot lay as a column
+                half = PROP_MIN_LINES * line_w / 2.0
+                room = room.buffer(-half).buffer(half)
+                pieces = [g for g in getattr(room, "geoms", [room]) if not g.is_empty and g.area >= min_mm2]
+                held = sum(g.area for g in pieces)
+                info.append({"mesh": idx, "z_mm": round(z, 2), "area_mm2": round(float(foot.area), 1),
+                             "held_mm2": round(float(held), 1)})
+                kept = []
+                for g in pieces:
+                    # the narrowest width: twice the largest circle that fits inside
+                    w = (2.0 * float(g.exterior.distance(polylabel(g, tolerance=0.05)))
+                         if g.geom_type == "Polygon" else 0.0)
+                    if w <= 0 or top / w > PROP_MAX_SLENDER:
+                        continue
+                    kept.append(g)
+                if len(kept) != len(pieces):
+                    info[-1]["held_mm2"] = round(float(sum(g.area for g in kept)), 1)
+                    info[-1]["too_slender"] = len(pieces) - len(kept)
+                for g in kept:
+                    col = _extrude(g, top)
+                    if col is not None and col.is_volume:
+                        col.apply_translation([0.0, 0.0, z0])
+                        out.append(col)
     return out, info
