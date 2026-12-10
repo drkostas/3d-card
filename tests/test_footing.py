@@ -193,3 +193,41 @@ def test_the_sheet_stays_inside_the_frame():
     s, _t, _i = F.sheet([c], parts=parts)
     assert s.bounds[0][0] >= c.bounds[0][0] - 1e-6 and s.bounds[1][0] <= c.bounds[1][0] + 1e-6
     assert s.bounds[0][1] >= c.bounds[0][1] - 1e-6 and s.bounds[1][1] <= c.bounds[1][1] + 1e-6
+
+
+def _tube_on_a_wall():
+    wall = trimesh.creation.box(extents=[2, 20, 16])
+    wall.apply_translation([0, 0, 8])
+    ring = trimesh.creation.annulus(r_min=2.6, r_max=3.9, height=9)
+    ring.apply_translation([4.9, 0, 6.4 + 4.5])
+    return trimesh.boolean.union([wall, ring])
+
+
+def test_a_tube_that_starts_in_mid_air_gets_a_prop_one_layer_short_of_it():
+    body = _tube_on_a_wall()
+    ps, info = F.props([body])
+    assert len(ps) == 1 and info[0]["held_mm2"] > 0.9 * info[0]["area_mm2"], info
+    p = ps[0]
+    assert abs(float(p.bounds[0][2])) < 1e-6 and abs(float(p.bounds[1][2]) - (6.4 - F.SHEET_GAP_Z)) < 1e-6
+    # it keeps clear of the wall it does not hold up
+    assert float(p.bounds[0][0]) >= 1.0 + F.PROP_GAP_XY - 1e-6
+    assert trimesh.boolean.intersection([p, body]).volume < 1e-6
+
+
+def test_a_ceiling_inside_a_closed_hollow_is_reported_and_gets_no_prop():
+    outer = trimesh.creation.cylinder(radius=4, height=6)
+    outer.apply_translation([0, 0, 3])
+    hollow = trimesh.creation.cylinder(radius=3, height=4)
+    hollow.apply_translation([0, 0, 3.5])
+    cup = trimesh.boolean.difference([outer, hollow])
+    ps, info = F.props([cup])
+    assert ps == [] and info and info[0]["held_mm2"] == 0.0 and info[0]["z_mm"] > 5
+
+
+def test_low_undersides_are_left_to_the_sheet_and_a_flat_part_gets_nothing():
+    ball = trimesh.creation.icosphere(subdivisions=4, radius=8)
+    ball.apply_translation([0, 0, 8])
+    slab = trimesh.creation.box(extents=[20, 20, 3])
+    slab.apply_translation([30, 0, 1.5])
+    ps, _info = F.props([ball, slab])
+    assert ps == []

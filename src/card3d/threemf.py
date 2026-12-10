@@ -18,6 +18,11 @@ white card, and black details inlaid flush in it as separate bodies.
   XY centre at `at`.
 - `thumbnail` adds a plain plate thumbnail, so a tool that would otherwise draw one from the model
   (slow for a large model) does not need to.
+- A part can carry a fourth item, a dict with `kind` and `settings`. `kind` is "part" (the default),
+  "modifier" (a shape that changes settings inside it, such as `{"sparse_infill_density": "100%"}`
+  to print a region solid), "support_enforcer" or "support_blocker". `settings` are slicer settings
+  for that part, written as its own metadata. Only parts of kind "part" are printed, and only they
+  decide where the object sits on the plate.
 """
 from __future__ import annotations
 
@@ -63,6 +68,19 @@ def _png(size, colour=(235, 235, 230)) -> bytes:
             + chunk(b"IDAT", zlib.compress(row * h, 9)) + chunk(b"IEND", b""))
 
 
+#: a part's `kind` and the subtype the slicers read for it
+KINDS = {"part": "normal_part", "modifier": "modifier_part", "support_enforcer": "support_enforcer",
+         "support_blocker": "support_blocker"}
+
+
+def _opts(p):
+    o = dict(p[3]) if len(p) > 3 and p[3] else {}
+    kind = o.get("kind", "part")
+    if kind not in KINDS:
+        raise ValueError(f"a part's kind is one of {sorted(KINDS)}, not {kind!r}")
+    return kind, dict(o.get("settings") or {})
+
+
 def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail=True):
     """Write `parts`, a list of (mesh, filament slot from 1, part name), as one object in a 3MF.
 
@@ -79,13 +97,16 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
             raise ValueError("a nozzle is 1 (left) or 2 (right)")
         if len(nozzles) < slots[-1]:
             raise ValueError(f"{len(nozzles)} nozzle(s) given for filament slots up to {slots[-1]}")
-    lo = np.min([np.asarray(p[0].bounds[0], float) for p in parts], axis=0)
-    hi = np.max([np.asarray(p[0].bounds[1], float) for p in parts], axis=0)
+    printed = [p for p in parts if _opts(p)[0] == "part"]
+    if not printed:
+        raise ValueError("no part of kind 'part' to print")
+    lo = np.min([np.asarray(p[0].bounds[0], float) for p in printed], axis=0)
+    hi = np.max([np.asarray(p[0].bounds[1], float) for p in printed], axis=0)
     shift = np.array([-(lo[0] + hi[0]) / 2.0, -(lo[1] + hi[1]) / 2.0, -lo[2]])
     wrapper = len(parts) + 1
     objs = []
-    for i, (mesh, _slot, _pname) in enumerate(parts, start=1):
-        m = mesh.copy()
+    for i, p in enumerate(parts, start=1):
+        m = p[0].copy()
         m.apply_translation(shift)
         objs.append(f'  <object id="{i}" type="model">\n{_mesh_xml(m)}  </object>\n')
     comps = "".join(f'    <component objectid="{i}"/>\n' for i in range(1, len(parts) + 1))
@@ -97,11 +118,14 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
              ' </resources>\n <build>\n'
              f'  <item objectid="{wrapper}" transform="1 0 0 0 1 0 0 0 1 {at[0]:.4f} {at[1]:.4f} 0"/>\n'
              ' </build>\n</model>\n')
-    part_xml = "".join(
-        f'    <part id="{i}" subtype="normal_part">\n'
-        f'      <metadata key="name" value="{_esc(pname)}"/>\n'
-        f'      <metadata key="extruder" value="{int(slot)}"/>\n'
-        f'    </part>\n' for i, (_m, slot, pname) in enumerate(parts, start=1))
+    part_xml = ""
+    for i, p in enumerate(parts, start=1):
+        kind, settings = _opts(p)
+        extra = "".join(f'      <metadata key="{_esc(k)}" value="{_esc(v)}"/>\n' for k, v in settings.items())
+        part_xml += (f'    <part id="{i}" subtype="{KINDS[kind]}">\n'
+                     f'      <metadata key="name" value="{_esc(p[2])}"/>\n'
+                     f'      <metadata key="extruder" value="{int(p[1])}"/>\n'
+                     f'{extra}    </part>\n')
     plate_map = ""
     if nozzles is not None:
         plate_map = ('    <metadata key="filament_map_mode" value="Manual"/>\n'
@@ -109,7 +133,7 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
     settings = ('<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
                 f'  <object id="{wrapper}">\n'
                 f'    <metadata key="name" value="{_esc(name)}"/>\n'
-                f'    <metadata key="extruder" value="{int(parts[0][1])}"/>\n'
+                f'    <metadata key="extruder" value="{int(printed[0][1])}"/>\n'
                 f'{part_xml}  </object>\n'
                 '  <plate>\n    <metadata key="plater_id" value="1"/>\n'
                 f'{plate_map}'

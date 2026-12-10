@@ -63,3 +63,38 @@ def test_a_wrong_nozzle_list_is_refused(tmp_path):
         threemf.write(tmp_path / "x.3mf", [(body, 1, "a"), (inlay, 2, "b")], nozzles=[1, 3])
     with pytest.raises(ValueError):
         threemf.write(tmp_path / "x.3mf", [(body, 1, "a"), (inlay, 2, "b")], nozzles=[1])
+
+
+def test_a_modifier_and_an_enforcer_are_written_with_their_kind_and_settings(tmp_path):
+    body, _inlay = _plate_and_inlay()
+    zone = trimesh.creation.icosphere(radius=3)
+    zone.apply_translation((0, 0, 1))
+    prop = trimesh.creation.box(extents=(4, 4, 6))
+    prop.apply_translation((30, 0, 3))
+    p = threemf.write(tmp_path / "kinds.3mf", [
+        (body, 1, "body"),
+        (zone, 1, "solid zone", {"kind": "modifier", "settings": {"sparse_infill_density": "100%"}}),
+        (prop, 1, "support here", {"kind": "support_enforcer"})])
+    s = zipfile.ZipFile(p).read("Metadata/model_settings.config").decode()
+    assert 'subtype="normal_part"' in s and 'subtype="modifier_part"' in s and 'subtype="support_enforcer"' in s
+    zone_xml = s[s.index('value="solid zone"') - 200:s.index('value="solid zone"') + 300]
+    assert 'key="sparse_infill_density" value="100%"' in zone_xml
+    assert s.count('key="sparse_infill_density"') == 1
+
+
+def test_only_printed_parts_decide_where_the_object_sits(tmp_path):
+    body, _inlay = _plate_and_inlay()
+    far = trimesh.creation.box(extents=(2, 2, 2))
+    far.apply_translation((100, 0, 1))
+    alone = _objects(threemf.write(tmp_path / "a.3mf", [(body, 1, "body")]))
+    both = _objects(threemf.write(tmp_path / "b.3mf", [(body, 1, "body"),
+                                                       (far, 1, "zone", {"kind": "modifier"})]))
+    assert np.allclose(alone[0].bounds, both[0].bounds)
+
+
+def test_an_unknown_kind_or_no_printed_part_is_refused(tmp_path):
+    body, _inlay = _plate_and_inlay()
+    with pytest.raises(ValueError, match="kind"):
+        threemf.write(tmp_path / "x.3mf", [(body, 1, "body", {"kind": "glue"})])
+    with pytest.raises(ValueError, match="no part"):
+        threemf.write(tmp_path / "y.3mf", [(body, 1, "zone", {"kind": "modifier"})])

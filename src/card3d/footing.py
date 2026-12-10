@@ -254,3 +254,65 @@ def sheet(meshes, parts=None, margin: float = SHEET_MARGIN, gap_xy: float = SHEE
     info = {"area_mm2": round(float(keep.area), 1),
             "left_out_mm2": round(float(sum(p.area for p in out)), 1), "taken_mm3": taken}
     return s, trimmed, info
+
+
+#: a prop's shortest side and smallest area: a thinner column does not print as a column
+PROP_MIN_MM2 = 2.0
+#: how far a prop keeps from every body it does not hold up
+PROP_GAP_XY = 0.3
+#: undersides lower than this are the sheet's to hold (its reading heights reach 2 mm)
+PROP_ABOVE = 2.0
+
+
+def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_mm2: float = PROP_MIN_MM2,
+          above: float = PROP_ABOVE, flat: float = 0.9, layer: float = 0.2):
+    """Columns from the plate up to every flat underside of the card that has open air below it.
+
+    A part can start in mid air: a tube on the side of a part lying down, a ledge sticking out. Its
+    first layer is then laid over nothing, and it sags into loose loops. A prop is a column under
+    that underside, shaped like it, standing on the plate and stopping `gap_z` (one empty layer)
+    short of it, so the part prints on it the way it prints on a support and the prop breaks away.
+
+    `meshes` is every body of the card on the plate, in one frame; the lowest point of them all is
+    the plate. An underside counts when its faces point down within acos(`flat`) of straight down and
+    it is more than `above` over the plate (lower ones are what `sheet` holds). The column is the
+    underside's shadow less every body below it, kept `gap_xy` clear, so a ledge inside a hollow gets
+    no prop: nothing can reach it from the plate. Returns `(props, info)`, the columns as meshes in
+    the meshes' frame, and for each underside its height, its area and how much of it a prop holds
+    (`held`), so an underside no prop can reach is reported rather than left silently in the air.
+    """
+    from shapely.ops import unary_union
+    z0 = min(float(m.bounds[0][2]) for m in meshes)
+    rel = [m.copy().apply_translation([0.0, 0.0, -z0]) for m in meshes]
+    out, info = [], []
+    for idx, m in enumerate(rel):
+        n, c = np.asarray(m.face_normals), np.asarray(m.triangles_center)
+        sel = np.nonzero((n[:, 2] < -flat) & (c[:, 2] > above))[0]
+        if not len(sel):
+            continue
+        bands = np.round(c[sel, 2] / layer).astype(int)
+        for b in sorted(set(bands.tolist())):
+            faces = sel[bands == b]
+            tris = [Polygon(t[:, :2]).buffer(0) for t in m.triangles[faces]]
+            foot = unary_union([t for t in tris if not t.is_empty])
+            if foot.area < min_mm2:
+                continue
+            z = float(np.min(m.triangles[faces][:, :, 2]))
+            top = z - gap_z
+            room = foot
+            for k in np.arange(layer / 2.0, top, layer * 2.0):
+                below = unary_union([_cut(o, float(k)) for o in rel])
+                if not below.is_empty:
+                    room = room.difference(below.buffer(gap_xy))
+                if room.is_empty:
+                    break
+            pieces = [g for g in getattr(room, "geoms", [room]) if not g.is_empty and g.area >= min_mm2]
+            held = sum(g.area for g in pieces)
+            info.append({"mesh": idx, "z_mm": round(z, 2), "area_mm2": round(float(foot.area), 1),
+                         "held_mm2": round(float(held), 1)})
+            for g in pieces:
+                col = _extrude(g, top)
+                if col is not None:
+                    col.apply_translation([0.0, 0.0, z0])
+                    out.append(col)
+    return out, info
