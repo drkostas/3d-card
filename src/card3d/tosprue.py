@@ -1076,7 +1076,7 @@ def _outline(mesh):
 
 
 def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, frame_w=NEST_FRAME_W,
-                  top=0.0, prefer=None, slack=None):
+                  top=0.0, prefer=None, slack=None, near=None):
     """Fit the parts close by their real outlines: (placed, moved, (W, H)).
 
     Largest first, each tried in four quarter turns about Z, at the lowest place where its outline,
@@ -1089,15 +1089,22 @@ def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, fr
     `prefer` maps a part to the turn (radians about Z) at which it reads the way it sits on the model
     (from `_spin_flat`). That turn is kept unless another quarter turn sits more than `slack` mm
     (`NEST_UPRIGHT_SLACK`) lower in the nest, so a head reads face up wherever the space allows.
+
+    `near` names parts to keep together along the left edge of the card (x = 0). They are placed
+    first, largest first, each at the leftmost place and then the lowest, so they fill a strip down
+    that edge; the rest fill round them as usual. On a card in two colours this gathers the parts
+    with a second colour beside the second nozzle's prime tower, so that nozzle does not travel
+    across the card, and over parts in the first colour, to reach them.
     """
     prefer = prefer or {}
+    near = set(near or ())
     slack_rows = (NEST_UPRIGHT_SLACK if slack is None else float(slack)) / step
     from scipy.signal import fftconvolve
     from shapely import contains_xy
     cols = int(width / step)
     canvas = np.zeros((int(1200 / step), cols), bool)
     placed, moved = {}, {}
-    order = sorted(parts, key=lambda n: -_outline(parts[n]).area)
+    order = sorted(parts, key=lambda n: (n not in near, -_outline(parts[n]).area))
     for n in order:
         m0 = parts[n]
         best, first = None, None
@@ -1121,8 +1128,12 @@ def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, fr
             if not len(free):
                 continue
             tops = free[:, 0] + h
-            i = np.lexsort((free[:, 1], tops))[0]
-            key = (int(tops[i]), int(free[i][1]))
+            if n in near:
+                i = np.lexsort((tops, free[:, 1]))[0]
+                key = (int(free[i][1]), int(tops[i]))
+            else:
+                i = np.lexsort((free[:, 1], tops))[0]
+                key = (int(tops[i]), int(free[i][1]))
             got = (key, int(free[i][0]), int(free[i][1]), R, m, mask, x0, y0)
             if k == 0:
                 first = got
@@ -1622,7 +1633,7 @@ def lay_out(parts, inner_w=200.0):
 # centre of mass projects inside its contact footprint) does not need one, so it is off by default.
 def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True, seat=True,
           anatomical=True, source=None, base_for=None, rows=None, down=None, across=None, bed=None,
-          upright=None, cross=False, nest=False, nest_width=100.0, plate=None):
+          upright=None, cross=False, nest=False, nest_width=100.0, plate=None, nest_near=None):
     # the parts, the joints between them and the notes come from the caller's source
     if source is None:
         raise ValueError("build() needs source=: a callable returning (parts, made, notes)")
@@ -1676,7 +1687,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         tries = []
         for _try in range(NEST_TRIES):
             placed, moved, (W, H) = nest_outlines(parts, nest_width, top=PLATE_H if plate else 0.0,
-                                                  corridor=dict(room), prefer=reads)
+                                                  corridor=dict(room), prefer=reads, near=nest_near)
             plate_poly, plate_text = name_plate(plate, W, H) if plate else (None, [])
             net, holds, weak = web_runners(placed, W, H, extra=plate_poly)
             outer = shapely_box(0.0, 0.0, W, H).buffer(-NEST_CORNER).buffer(NEST_CORNER)

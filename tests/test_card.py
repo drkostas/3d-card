@@ -374,3 +374,24 @@ def test_a_crowded_tag_left_after_the_last_try_is_reported(monkeypatch):
     assert want and got["crowded_tags"] == want
     said = " ".join(x for x in got["notes"] if "number tag" in x)
     assert all(n in said for n in want)
+
+
+def test_the_nest_gathers_the_near_parts_along_the_left_edge(kit):
+    parts, _made, _notes = kit()
+    plain, _m, _s = T.nest_outlines(parts, 80.0)
+    plain_left = {k: float(m.bounds[0][0]) for k, m in plain.items()}
+    # the test means something only if a part sits away from the edge without the group
+    away = [k for k, x in plain_left.items() if x > min(plain_left.values()) + T.NEST_STEP]
+    assert away, plain_left
+    for n in parts:
+        grouped, _m2, _s2 = T.nest_outlines(parts, 80.0, near={n})
+        left = {k: float(m.bounds[0][0]) for k, m in grouped.items()}
+        assert left[n] <= min(left.values()) + T.NEST_STEP, (n, left)
+    # and a near group never overlaps the rest
+    from shapely.geometry import Polygon
+    grouped, _m, _s = T.nest_outlines(parts, 80.0, near={"wheel", "rod"})
+    fps = {k: Polygon(T.footprint(m)).buffer(0) for k, m in grouped.items()}
+    names = sorted(fps)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            assert fps[a].distance(fps[b]) >= 2 * T.NEST_CORRIDOR - 2 * T.NEST_STEP, (a, b)

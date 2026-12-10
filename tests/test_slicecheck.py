@@ -409,3 +409,21 @@ def test_check_fails_a_slice_with_an_overhang_over_the_bar(monkeypatch):
     assert not bad["ok"] and not bad["overhangs"]["ok"] and bad["overhangs"]["over_bar"][0]["z"] == 5.0
     unasked = SC.check(sliced, card, overrides={"brim_type": "no_brim"})
     assert unasked["ok"] and unasked["overhangs"] is None
+def _two_tools(cross: bool):
+    """A white block 20 mm square, then the second nozzle starting 20 mm to its right and moving
+    left along y = 10 (straight across the block) or y = -10 (below it)."""
+    y = 10 if cross else -10
+    g = ["M83", "; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "T0"] + _filled(10, 0, 30, 20)
+    g += ["G0 X50 Y30", "T1", f"G0 X50 Y{y}", f"G0 X0 Y{y}", "; FEATURE: Outer wall", f"G1 X-2 Y{y} E0.1"]
+    return "\n".join(g) + "\n"
+
+
+def test_cross_travel_measures_the_second_nozzle_crossing_the_first_colour():
+    r = SC.cross_travel(_two_tools(cross=True))
+    assert 18.0 < r[1]["over_other_mm"] < 23.0 and r[1]["travel_mm"] >= 38.0, r
+    assert r[1]["worst_layers"][0][0] == 0.2
+
+
+def test_cross_travel_reads_nothing_for_a_move_round_the_first_colour():
+    r = SC.cross_travel(_two_tools(cross=False))
+    assert r[1]["over_other_mm"] == 0.0 and r[1]["travel_mm"] >= 38.0, r

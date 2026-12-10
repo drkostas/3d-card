@@ -575,7 +575,8 @@ def part_at(placed: dict, x: float, y: float):
 
 
 def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
-          air_max_mm2: float | None = None, overhang_max_mm2: float | None = None) -> dict:
+          air_max_mm2: float | None = None, overhang_max_mm2: float | None = None,
+          cross_max_mm: float | None = None) -> dict:
     """Read a slice against its card: settings, plate, first layer, islands and brims.
 
     `sliced` is `read_3mf`'s result and `card` the mesh as it lies on the plate in the G-code's
@@ -589,6 +590,9 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
 
     With `overhang_max_mm2` every layer is read too (see `overhangs`), and the slice fails when any
     one patch prints more than that with nothing in the two layers under it.
+
+    With `cross_max_mm` the moves of each nozzle over parts printed by another filament are read
+    (see `cross_travel`), and the slice fails when one nozzle travels more than that over them.
 
     A brim is wanted unless the overrides ask for `brim_type` `no_brim` or the brim width is 0. When
     it is wanted, every island needs a brim ring and the first layer has to be the largest. When it
@@ -652,8 +656,13 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
         largest = patches[0]["mm2"] if patches else 0.0
         over = {"max_mm2": overhang_max_mm2, "largest_mm2": largest, "ok": largest <= overhang_max_mm2,
                 "over_bar": [p for p in patches if p["mm2"] > overhang_max_mm2][:20], "patches": len(patches)}
+    cross = None
+    if cross_max_mm is not None:
+        per = cross_travel(gcode)
+        worst = max((r["over_other_mm"] for r in per.values()), default=0.0)
+        cross = {"max_mm": cross_max_mm, "worst_mm": worst, "by_filament": per, "ok": worst <= cross_max_mm}
     ok = (all(v["ok"] for v in landed.values()) and bed["ok"] and brim_ok and size_ok and air["ok"]
-          and (over is None or over["ok"])
+          and (over is None or over["ok"]) and (cross is None or cross["ok"])
           and all(i["first_layer_moves"] > 0 and (i["brim"] or not brim_wanted) for i in out_islands)
           and bool(out_islands))
     return {"ok": bool(ok), "time_s": float(pred.group(1)) if pred else None,
@@ -663,7 +672,8 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
             "first_layer_is_largest": first_is_largest, "brim_wanted": brim_wanted,
             "brim_lines": len(brim), "settings": landed, "bed": bed,
             "islands": out_islands, "lined_up": bool(size_ok), "shift_mm": shift, "slicer_warnings": warnings,
-            "per_layer_mm": [round(v, 1) for v in per_layer], "in_air": air, "overhangs": over}
+            "per_layer_mm": [round(v, 1) for v in per_layer], "in_air": air, "overhangs": over,
+            "cross_travel": cross}
 
 
 def coverage(card, sliced, shift, line_w=0.42, step=5):
@@ -752,3 +762,76 @@ def picture(card, sliced, rep, path: pathlib.Path):
     fig.savefig(path, facecolor=fig.get_facecolor())
     plt.close(fig)
     return path
+
+
+def cross_travel(gcode: str, cell: float = 1.0) -> dict:
+    """How far each filament's nozzle travels over what the other filaments printed, per layer.
+
+    On a card in two colours a nozzle that moves over parts printed in the other colour can leave a
+    drop of its own colour there (dark dots along the edges of a white frame, say). This reads every
+    move that lays no line, by the filament active at the time (`T<n>` lines), and measures how much
+    of it passes over a cell of `cell` mm where another filament printed on the same layer or the one
+    below. The prime tower is left out. Returns {filament: {"travel_mm", "over_other_mm",
+    "worst_layers": [(z, mm), ...]}} with filaments counted from 0 as the G-code names them.
+    """
+    import re
+    tool, z, x, y, feat = None, 0.0, 0.0, 0.0, ""
+    printed: dict = {}
+    moves = []
+    for line in gcode.splitlines():
+        if line.startswith("; Z_HEIGHT:"):
+            z = round(float(line.split(":")[1]), 3)
+            continue
+        if line.startswith("; FEATURE:"):
+            feat = line[10:].strip()
+            continue
+        m = re.match(r"^T(\d+)\b", line)
+        if m and int(m.group(1)) < 64:
+            tool = int(m.group(1))
+            continue
+        if not (line.startswith("G1 ") or line.startswith("G0 ")):
+            continue
+        mx, my = re.search(r" X(-?[\d.]+)", line), re.search(r" Y(-?[\d.]+)", line)
+        if not (mx or my):
+            continue
+        X = float(mx.group(1)) if mx else x
+        Y = float(my.group(1)) if my else y
+        me = re.search(r" E(-?[\d.]+)", line)
+        if tool is not None:
+            if me and float(me.group(1)) > 0:
+                if feat not in TOWER_FEATURES:
+                    n = max(1, int(np.hypot(X - x, Y - y) / (cell / 2)))
+                    cells = printed.setdefault(z, {}).setdefault(tool, set())
+                    for t in np.linspace(0, 1, n + 1):
+                        cells.add((int(round((x + (X - x) * t) / cell)), int(round((y + (Y - y) * t) / cell))))
+            else:
+                moves.append((z, tool, x, y, X, Y))
+        x, y = X, Y
+    zs = sorted(printed)
+    prev = {zz: (zs[i - 1] if i else None) for i, zz in enumerate(zs)}
+    out: dict = {}
+    for z, t, x0, y0, x1, y1 in moves:
+        r = out.setdefault(t, {"travel_mm": 0.0, "over_other_mm": 0.0, "_layers": {}})
+        d = float(np.hypot(x1 - x0, y1 - y0))
+        r["travel_mm"] += d
+        if d == 0:
+            continue
+        other = set()
+        for zz in (z, prev.get(z)):
+            for tt, cs in printed.get(zz, {}).items() if zz is not None else ():
+                if tt != t:
+                    other |= cs
+        if not other:
+            continue
+        n = max(1, int(d / (cell / 2)))
+        hit = sum(1 for k in range(n) if (int(round((x0 + (x1 - x0) * (k + 0.5) / n) / cell)),
+                                          int(round((y0 + (y1 - y0) * (k + 0.5) / n) / cell))) in other)
+        over = d * hit / n
+        r["over_other_mm"] += over
+        r["_layers"][z] = r["_layers"].get(z, 0.0) + over
+    for t, r in out.items():
+        layers = r.pop("_layers")
+        r["travel_mm"] = round(r["travel_mm"], 1)
+        r["over_other_mm"] = round(r["over_other_mm"], 1)
+        r["worst_layers"] = [(zz, round(v, 1)) for zz, v in sorted(layers.items(), key=lambda kv: -kv[1])[:5]]
+    return out
