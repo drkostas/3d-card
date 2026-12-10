@@ -341,3 +341,71 @@ def test_in_air_counts_what_stands_on_a_sheet_one_layer_down_as_held():
     # the sheet is the first layer, the card's side prints on the third, the second is left empty
     g = _stack(_filled(0, -3, 20, 5), _filled(0, 0, 20, 2), _filled(0, -2, 20, 4))
     assert SC.in_air(g)["total_mm2"] < 1.0
+
+
+def _ring(cx, cy, r_in, r_out, feature="Outer wall", step=0.4):
+    """G-code circles filling a ring, one per `step`, as one feature."""
+    g = [f"; FEATURE: {feature}"]
+    r = r_in
+    while r <= r_out + 1e-9:
+        pts = [(cx + r * np.cos(t), cy + r * np.sin(t)) for t in np.linspace(0, 2 * np.pi, 48)]
+        g.append(f"G0 X{pts[0][0]:.3f} Y{pts[0][1]:.3f}")
+        g += [f"G1 X{x:.3f} Y{y:.3f} E0.02" for x, y in pts[1:]]
+        r += step
+    return g
+
+
+def test_overhangs_find_a_ledge_over_a_hollow_high_in_a_part():
+    # a cup 8 mm across with a hollow 6 mm across, 30 layers up; at layer 25 a ledge narrows the
+    # hollow to 3 mm with nothing in the layers just under it (the cup's floor is 24 layers down)
+    floor = [_ring(10, 10, 0.2, 4.0)]
+    wall = [_ring(10, 10, 3.0, 4.0)] * 23
+    ledge = [_ring(10, 10, 1.5, 4.0)] * 6
+    g = _stack(*(floor + wall + ledge))
+    found = SC.overhangs(g)
+    assert found and found[0]["mm2"] > 4.0, found
+    assert abs(found[0]["z"] - 0.2 * 25) < 0.01 and abs(found[0]["x"] - 10) < 1 and abs(found[0]["y"] - 10) < 1
+    # the old first-layers reading cannot see it, which is why this one exists
+    assert SC.in_air(g)["total_mm2"] < 1.0
+
+
+def test_overhangs_find_a_tube_that_starts_in_mid_air():
+    beside = [_filled(0, 0, 4, 20)] * 40
+    tube = [[]] * 30 + [_ring(12, 10, 1.5, 3.0)] * 10
+    g = _stack(*[b + t for b, t in zip(beside, tube)])
+    found = SC.overhangs(g)
+    assert found and abs(found[0]["z"] - 0.2 * 31) < 0.01 and found[0]["mm2"] > 10, found
+
+
+def test_overhangs_hold_a_part_one_empty_layer_over_a_sheet():
+    g = _stack(_filled(0, -3, 20, 5), [], _filled(0, 0, 20, 2), _filled(0, 0, 20, 2))
+    assert SC.overhangs(g) == []
+
+
+def test_overhangs_leave_a_45_degree_slope_alone():
+    layers = [_filled(0, 0, 10 + 0.2 * k, 6) for k in range(20)]
+    assert SC.overhangs(_stack(*layers)) == []
+
+
+def test_overhangs_leave_a_bridge_over_a_hollow_alone():
+    floor = [_ring(10, 10, 0.2, 4.0)]
+    wall = [_ring(10, 10, 3.0, 4.0)] * 23
+    roof = [_ring(10, 10, 3.0, 4.0) + _filled(6.5, 6.5, 13.5, 13.5, feature="Bridge")]
+    assert SC.overhangs(_stack(*(floor + wall + roof))) == []
+
+
+def test_overhangs_leave_a_straight_hollow_alone():
+    g = _stack(*([_ring(10, 10, 0.2, 4.0)] + [_ring(10, 10, 3.0, 4.0)] * 29))
+    assert SC.overhangs(g) == []
+
+
+def test_check_fails_a_slice_with_an_overhang_over_the_bar(monkeypatch):
+    sliced = _no_brim_gcode()
+    card, _turns = SC.placed_as_sliced(_card(), sliced)
+    good = SC.check(sliced, card, overrides={"brim_type": "no_brim"}, overhang_max_mm2=2.0)
+    assert good["ok"] and good["overhangs"]["ok"], good["overhangs"]
+    monkeypatch.setattr(SC, "overhangs", lambda g, **k: [{"x": 1.0, "y": 2.0, "z": 5.0, "mm2": 17.0}])
+    bad = SC.check(sliced, card, overrides={"brim_type": "no_brim"}, overhang_max_mm2=2.0)
+    assert not bad["ok"] and not bad["overhangs"]["ok"] and bad["overhangs"]["over_bar"][0]["z"] == 5.0
+    unasked = SC.check(sliced, card, overrides={"brim_type": "no_brim"})
+    assert unasked["ok"] and unasked["overhangs"] is None

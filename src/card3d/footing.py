@@ -151,18 +151,22 @@ SHEET_READ_AT = (0.3, 0.5, 0.8, 1.2, 1.6, 2.0)
 def _extrude(poly, h):
     """A shapely (multi)polygon extruded `h` up from z = 0, as one watertight trimesh.
 
-    manifold3d's cross-section takes every ring at once with the even-odd fill, which stays a closed
-    volume where a hole runs close to an outline; trimesh's own extrusion did not, piece by piece."""
-    from manifold3d import CrossSection, FillRule
+    manifold3d's cross-section takes every ring at once, which stays a closed volume where a hole
+    runs close to an outline; trimesh's own extrusion did not, piece by piece. Each outline is turned
+    counter-clockwise and each hole clockwise first, so the positive fill rule (the only one
+    manifold3d 4 offers, and the default before it) leaves the holes open."""
+    from manifold3d import CrossSection
+    from shapely.geometry.polygon import orient
     rings = []
     for g in getattr(poly, "geoms", [poly]):
         if g.is_empty:
             continue
+        g = orient(g, sign=1.0)
         rings.append(np.asarray(g.exterior.coords)[:-1, :2])
         rings.extend(np.asarray(r.coords)[:-1, :2] for r in g.interiors)
     if not rings:
         return None
-    m = CrossSection(rings, FillRule.EvenOdd).extrude(h).to_mesh()
+    m = CrossSection(rings).extrude(h).to_mesh()
     return trimesh.Trimesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts), process=True)
 
 
