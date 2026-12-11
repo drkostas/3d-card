@@ -195,11 +195,11 @@ def test_the_sheet_stays_inside_the_frame():
     assert s.bounds[0][1] >= c.bounds[0][1] - 1e-6 and s.bounds[1][1] <= c.bounds[1][1] + 1e-6
 
 
-def _tube_on_a_wall():
+def _tube_on_a_wall(bottom=6.4):
     wall = trimesh.creation.box(extents=[2, 20, 16])
     wall.apply_translation([0, 0, 8])
     ring = trimesh.creation.annulus(r_min=2.6, r_max=3.9, height=9)
-    ring.apply_translation([4.9, 0, 6.4 + 4.5])
+    ring.apply_translation([4.9, 0, bottom + 4.5])
     return trimesh.boolean.union([wall, ring])
 
 
@@ -212,6 +212,31 @@ def test_a_tube_that_starts_in_mid_air_gets_a_prop_one_layer_short_of_it():
     # it keeps clear of the wall it does not hold up
     assert float(p.bounds[0][0]) >= 1.0 + F.PROP_GAP_XY - 1e-6
     assert trimesh.boolean.intersection([p, body]).volume < 1e-6
+
+
+def test_a_prop_stops_one_whole_layer_under_where_the_part_first_prints():
+    # a slicer cuts each 0.2 mm layer at its middle, so a part whose underside is at 6.30 mm first
+    # prints in the layer from 6.4 to 6.6, and a part at 6.22 mm in the layer from 6.2 to 6.4
+    assert abs(F._prop_top(6.4, 0.2, 0.2) - 6.2) < 1e-9
+    assert abs(F._prop_top(6.302, 0.2, 0.2) - 6.2) < 1e-9
+    assert abs(F._prop_top(6.22, 0.2, 0.2) - 6.0) < 1e-9
+    assert abs(F._prop_top(6.302, 0.4, 0.2) - 6.0) < 1e-9          # two empty layers when asked
+
+
+def test_each_underside_takes_its_own_height_not_its_bands():
+    # a tube 6.30 mm up and, on another part of the same card, a ledge whose underside slopes
+    # gently from 6.22 mm: the faces of both fall in one band, and the tube's prop must stop one empty layer under the
+    # tube, not under the low corner of the ledge
+    tube = _tube_on_a_wall(bottom=6.302)
+    post = trimesh.creation.box(extents=[3, 3, 10])
+    post.apply_translation([40, 0, 5])
+    x0, x1 = 41.5, 44.5
+    pts = [[x, y, z] for x, zb in ((x0, 6.22), (x1, 6.5)) for y in (-1.5, 1.5) for z in (zb, 8.5)]
+    ledge = trimesh.convex.convex_hull(np.array(pts, float))
+    card = trimesh.boolean.union([tube, post, ledge])         # one mesh, as a card is
+    ps, info = F.props([card])
+    tops = sorted(round(float(p.bounds[1][2]), 3) for p in ps if float(p.bounds[1][0]) < 20)
+    assert tops == [6.2], (tops, info)
 
 
 def test_a_ceiling_inside_a_closed_hollow_is_reported_and_gets_no_prop():
