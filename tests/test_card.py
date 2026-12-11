@@ -376,7 +376,7 @@ def test_a_crowded_tag_left_after_the_last_try_is_reported(monkeypatch):
     assert all(n in said for n in want)
 
 
-def test_the_nest_gathers_the_near_parts_along_the_left_edge(kit):
+def test_the_nest_gathers_the_near_parts_at_the_left_edge(kit):
     parts, _made, _notes = kit()
     plain, _m, _s = T.nest_outlines(parts, 80.0)
     plain_left = {k: float(m.bounds[0][0]) for k, m in plain.items()}
@@ -395,3 +395,22 @@ def test_the_nest_gathers_the_near_parts_along_the_left_edge(kit):
     for i, a in enumerate(names):
         for b in names[i + 1:]:
             assert fps[a].distance(fps[b]) >= 2 * T.NEST_CORRIDOR - 2 * T.NEST_STEP, (a, b)
+
+
+def test_the_near_parts_grow_as_one_block_from_the_corner_not_a_strip():
+    """Six 10 mm blocks in the near group of a card 80 mm wide. Placed each at the leftmost place
+    they made a strip six blocks tall up the left edge, so a nozzle visiting them crossed the card's
+    height on every layer. Now they make a block at most three tall, and no other part sits nearer
+    the corner than the farthest of them."""
+    import trimesh
+    parts = {}
+    for i in range(6):
+        parts[f"near{i}"] = trimesh.creation.box(extents=(10, 10, 2))
+    for i in range(6):
+        parts[f"other{i}"] = trimesh.creation.box(extents=(12, 8, 2))
+    placed, _m, _s = T.nest_outlines(parts, 80.0, near={f"near{i}" for i in range(6)})
+    near = [placed[f"near{i}"].bounds for i in range(6)]
+    tall = max(b[1][1] for b in near) - min(b[0][1] for b in near)
+    assert tall <= 3 * (10 + 2 * T.NEST_CORRIDOR) + T.NEST_STEP, tall
+    left = min(b[0][0] for b in near)
+    assert all(b[0][0] - left < 40 for b in near)
