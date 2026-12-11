@@ -1090,9 +1090,9 @@ def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, fr
     (from `_spin_flat`). That turn is kept unless another quarter turn sits more than `slack` mm
     (`NEST_UPRIGHT_SLACK`) lower in the nest, so a head reads face up wherever the space allows.
 
-    `near` names parts to keep together along the left edge of the card (x = 0). They are placed
-    first, largest first, each at the leftmost place and then the lowest, so they fill a strip down
-    that edge; the rest fill round them as usual. On a card in two colours this gathers the parts
+    `near` names parts to keep together in the card's lower left corner. They are placed first,
+    largest first, each where its middle is nearest that corner, so they grow as one block from it
+    rather than a strip up the whole left edge; the rest fill round them as usual. On a card in two colours this gathers the parts
     with a second colour beside the second nozzle's prime tower, so that nozzle does not travel
     across the card, and over parts in the first colour, to reach them.
     """
@@ -1129,8 +1129,11 @@ def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, fr
                 continue
             tops = free[:, 0] + h
             if n in near:
-                i = np.lexsort((tops, free[:, 1]))[0]
-                key = (int(free[i][1]), int(tops[i]))
+                # the place whose middle is nearest the card's lower left corner, so the group
+                # grows as one block from that corner rather than a strip up the whole edge
+                d2 = (free[:, 1] + w / 2.0) ** 2 + (free[:, 0] + h / 2.0) ** 2
+                i = int(np.argmin(d2))
+                key = (float(d2[i]), int(free[i][1]))
             else:
                 i = np.lexsort((free[:, 1], tops))[0]
                 key = (int(tops[i]), int(free[i][1]))
