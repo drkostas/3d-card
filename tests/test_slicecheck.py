@@ -427,3 +427,17 @@ def test_cross_travel_measures_the_second_nozzle_crossing_the_first_colour():
 def test_cross_travel_reads_nothing_for_a_move_round_the_first_colour():
     r = SC.cross_travel(_two_tools(cross=False))
     assert r[1]["over_other_mm"] == 0.0 and r[1]["travel_mm"] >= 38.0, r
+
+
+def test_cross_travel_leaves_a_move_beside_the_other_colours_wall_alone():
+    """A move 0.5 mm from the edge of a white block, inside a black detail beside it, passes over
+    no white line (the white line is 0.42 mm wide, so it reaches 0.21 mm past its centre), while
+    one 0.1 mm from that centre does pass over it. A grid of 1 mm cells read both as crossing."""
+    def g(y):
+        t = ["M83", "; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "; LINE_WIDTH: 0.42", "T0"] + _filled(10, 0, 30, 20)
+        t += ["G0 X50 Y40", "T1", f"G0 X12 Y{y}", f"G0 X28 Y{y}", "; FEATURE: Outer wall", f"G1 X28 Y{y + 1} E0.1"]
+        return "\n".join(t) + "\n"
+    beside = SC.cross_travel(g(20.5))
+    over = SC.cross_travel(g(20.1))
+    assert beside[1]["over_other_mm"] < 0.5, beside
+    assert 15.0 < over[1]["over_other_mm"] < 17.0, over

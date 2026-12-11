@@ -764,23 +764,34 @@ def picture(card, sliced, rep, path: pathlib.Path):
     return path
 
 
-def cross_travel(gcode: str, cell: float = 1.0) -> dict:
+def cross_travel(gcode: str, cell: float | None = None, width: float = 0.42) -> dict:
     """How far each filament's nozzle travels over what the other filaments printed, per layer.
 
     On a card in two colours a nozzle that moves over parts printed in the other colour can leave a
     drop of its own colour there (dark dots along the edges of a white frame, say). This reads every
     move that lays no line, by the filament active at the time (`T<n>` lines), and measures how much
-    of it passes over a cell of `cell` mm where another filament printed on the same layer or the one
-    below. The prime tower is left out. Returns {filament: {"travel_mm", "over_other_mm",
+    of it passes over a line another filament printed on the same layer or the one below. Each
+    printed line counts as a strip as wide as the G-code's own `; LINE_WIDTH:` says (`width` until
+    the first one), so a move inside a detail that runs beside the other colour's wall is not read
+    as crossing it. The prime tower is left out. Returns {filament: {"travel_mm", "over_other_mm",
     "worst_layers": [(z, mm), ...]}} with filaments counted from 0 as the G-code names them.
+    `cell` is accepted for older callers and ignored: a grid read the same G-code as 3.4, 2.7 or
+    1.8 m at cells of 1, 0.5 and 0.25 mm.
     """
     import re
-    tool, z, x, y, feat = None, 0.0, 0.0, 0.0, ""
-    printed: dict = {}
+    import shapely
+    tool, z, x, y, feat, w = None, 0.0, 0.0, 0.0, "", float(width)
+    lines: dict = {}
     moves = []
     for line in gcode.splitlines():
         if line.startswith("; Z_HEIGHT:"):
             z = round(float(line.split(":")[1]), 3)
+            continue
+        if line.startswith("; LINE_WIDTH:"):
+            try:
+                w = float(line.split(":")[1])
+            except ValueError:
+                pass
             continue
         if line.startswith("; FEATURE:"):
             feat = line[10:].strip()
@@ -800,15 +811,20 @@ def cross_travel(gcode: str, cell: float = 1.0) -> dict:
         if tool is not None:
             if me and float(me.group(1)) > 0:
                 if feat not in TOWER_FEATURES:
-                    n = max(1, int(np.hypot(X - x, Y - y) / (cell / 2)))
-                    cells = printed.setdefault(z, {}).setdefault(tool, set())
-                    for t in np.linspace(0, 1, n + 1):
-                        cells.add((int(round((x + (X - x) * t) / cell)), int(round((y + (Y - y) * t) / cell))))
+                    lines.setdefault(z, {}).setdefault(tool, []).append((x, y, X, Y, w))
             else:
                 moves.append((z, tool, x, y, X, Y))
         x, y = X, Y
+    printed: dict = {}
+    for zz, by_tool in lines.items():
+        for tt, segs in by_tool.items():
+            a = np.asarray(segs, float)
+            strips = shapely.buffer(shapely.linestrings(np.stack([a[:, [0, 1]], a[:, [2, 3]]], axis=1)),
+                                    a[:, 4] / 2.0, quad_segs=2)
+            printed.setdefault(zz, {})[tt] = shapely.union_all(strips)
     zs = sorted(printed)
     prev = {zz: (zs[i - 1] if i else None) for i, zz in enumerate(zs)}
+    others: dict = {}
     out: dict = {}
     for z, t, x0, y0, x1, y1 in moves:
         r = out.setdefault(t, {"travel_mm": 0.0, "over_other_mm": 0.0, "_layers": {}})
@@ -816,17 +832,19 @@ def cross_travel(gcode: str, cell: float = 1.0) -> dict:
         r["travel_mm"] += d
         if d == 0:
             continue
-        other = set()
-        for zz in (z, prev.get(z)):
-            for tt, cs in printed.get(zz, {}).items() if zz is not None else ():
-                if tt != t:
-                    other |= cs
-        if not other:
+        if (z, t) not in others:
+            parts = [g for zz in (z, prev.get(z)) if zz is not None
+                     for tt, g in printed.get(zz, {}).items() if tt != t]
+            other = shapely.union_all(parts) if parts else None
+            if other is not None:
+                shapely.prepare(other)
+            others[(z, t)] = other
+        other = others[(z, t)]
+        if other is None:
             continue
-        n = max(1, int(d / (cell / 2)))
-        hit = sum(1 for k in range(n) if (int(round((x0 + (x1 - x0) * (k + 0.5) / n) / cell)),
-                                          int(round((y0 + (y1 - y0) * (k + 0.5) / n) / cell))) in other)
-        over = d * hit / n
+        over = float(shapely.intersection(shapely.linestrings([(x0, y0), (x1, y1)]), other).length)
+        if over <= 0:
+            continue
         r["over_other_mm"] += over
         r["_layers"][z] = r["_layers"].get(z, 0.0) + over
     for t, r in out.items():
