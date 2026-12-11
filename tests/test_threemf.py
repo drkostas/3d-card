@@ -98,3 +98,16 @@ def test_an_unknown_kind_or_no_printed_part_is_refused(tmp_path):
         threemf.write(tmp_path / "x.3mf", [(body, 1, "body", {"kind": "glue"})])
     with pytest.raises(ValueError, match="no part"):
         threemf.write(tmp_path / "y.3mf", [(body, 1, "zone", {"kind": "modifier"})])
+
+
+def test_an_inlay_whose_room_was_filled_again_is_refused(tmp_path):
+    plate, inlay = _plate_and_inlay()
+    full = trimesh.creation.box(extents=(20, 20, 2))
+    full.apply_translation((0, 0, 1))                     # the room cut, then filled again
+    with pytest.raises(ValueError, match="fill the same space"):
+        threemf.write(tmp_path / "a.3mf", [(full, 1, "plate"), (inlay, 2, "inlay")])
+    assert threemf.overlaps([(full, 1, "plate"), (inlay, 2, "inlay")])[0][:2] == ("plate", "inlay")
+    # the same inlay in its room only touches the plate, and one filament may overlap itself
+    assert threemf.overlaps([(plate, 1, "plate"), (inlay, 2, "inlay")]) == []
+    assert threemf.overlaps([(full, 1, "plate"), (inlay, 1, "inlay")]) == []
+    threemf.write(tmp_path / "b.3mf", [(full, 1, "plate"), (inlay, 2, "inlay")], allow_overlap=True)

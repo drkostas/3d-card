@@ -30,6 +30,7 @@ import io
 import zipfile
 
 import numpy as np
+import trimesh
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -81,11 +82,45 @@ def _opts(p):
     return kind, dict(o.get("settings") or {})
 
 
-def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail=True):
+#: the most two printed parts of different filaments may share, in mm3, before `write` refuses
+OVERLAP_MM3 = 0.05
+
+
+def overlaps(parts, tol_mm3: float = OVERLAP_MM3) -> list:
+    """Every pair of printed parts with different filaments that fill the same space.
+
+    A slicer gives a shared space to one of the two parts and says nothing, so a detail meant to be
+    black can print white (or white over black) with no warning. This happens when a room cut for
+    a detail is filled again later, for example by joining the whole part back onto the card after
+    the cut. Returns `[(name_a, name_b, mm3)]` for each pair sharing more than `tol_mm3`; parts that
+    only touch share nothing. Modifiers and other volumes that are not printed are left out.
+    """
+    printed = [p for p in parts if _opts(p)[0] == "part"]
+    out = []
+    for i, a in enumerate(printed):
+        for b in printed[i + 1:]:
+            if int(a[1]) == int(b[1]):
+                continue
+            lo = np.maximum(a[0].bounds[0], b[0].bounds[0])
+            hi = np.minimum(a[0].bounds[1], b[0].bounds[1])
+            if np.any(hi - lo <= 0):
+                continue
+            both = trimesh.boolean.intersection([a[0], b[0]], check_volume=False)
+            v = 0.0 if both is None or both.is_empty else abs(float(both.volume))
+            if v > tol_mm3:
+                out.append((str(a[2]), str(b[2]), round(v, 3)))
+    return out
+
+
+def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail=True,
+          allow_overlap=False):
     """Write `parts`, a list of (mesh, filament slot from 1, part name), as one object in a 3MF.
 
     `nozzles` is the nozzle (1 or 2) for each filament slot 1..N, or None to leave the choice to the
     slicer. Returns `path`.
+
+    Printed parts of different filaments must not fill the same space (`overlaps`): the slicer
+    would pick one colour there without a word, so `write` refuses them unless `allow_overlap`.
     """
     if not parts:
         raise ValueError("no parts to write")
@@ -100,6 +135,12 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
     printed = [p for p in parts if _opts(p)[0] == "part"]
     if not printed:
         raise ValueError("no part of kind 'part' to print")
+    if not allow_overlap:
+        shared = overlaps(parts)
+        if shared:
+            raise ValueError("parts of different filaments fill the same space, so the slicer would "
+                             "print one colour there: " + "; ".join(f"{a} and {b} share {v} mm3"
+                                                                   for a, b, v in shared))
     lo = np.min([np.asarray(p[0].bounds[0], float) for p in printed], axis=0)
     hi = np.max([np.asarray(p[0].bounds[1], float) for p in printed], axis=0)
     shift = np.array([-(lo[0] + hi[0]) / 2.0, -(lo[1] + hi[1]) / 2.0, -lo[2]])
