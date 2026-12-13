@@ -1263,7 +1263,9 @@ def nest_mirror(parts, pairs, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STE
     centre line. The right part of a pair stands where the left one's mirror image stands, turned to
     the quarter turn that looks most like that mirror image from above (its height map, `_relief`). Every part is first turned
     straight (`_straight_turn`), or to its turn in `prefer` (radians about Z) when it has one, and
-    is then tried only in quarter turns, so it lies straight along or across the card.
+    is then tried only in quarter turns, so it lies straight along or across the card. A part in
+    `prefer` keeps that reading turn unless another quarter turn sits more than
+    `NEST_UPRIGHT_SLACK` lower, as in `nest_outlines`, so a head reads face up where space allows.
 
     Largest first, a centre part takes the lowest place on the centre line where it overlaps nothing,
     and a pair takes the lowest place where both halves fit and then the one nearest the centre line,
@@ -1329,10 +1331,11 @@ def nest_mirror(parts, pairs, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STE
     units = [("pair", p) for p in pairs] + [("centre", (n,)) for n in parts if n not in paired]
     units.sort(key=lambda u: -sum(_outline(parts[n]).area for n in u[1]))
     centre_col = cols / 2.0
+    slack_rows = NEST_UPRIGHT_SLACK / step         # as nest_outlines, a reading turn is kept within this
     for kind, names in units:
         if kind == "centre":
             n = names[0]
-            best = None
+            best = first = None
             for k in range(4):
                 R, m, mask, x0, y0, mid = turned(n, k)
                 h, w = mask.shape
@@ -1344,14 +1347,19 @@ def nest_mirror(parts, pairs, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STE
                 if not len(free):
                     continue
                 key = (int(free[0]) + h, k)
+                got = (key, R, m, mask, x0, y0, int(free[0]), cc)
+                if k == 0:
+                    first = got
                 if best is None or key < best[0]:
-                    best = (key, R, m, mask, x0, y0, int(free[0]), cc)
+                    best = got
             if best is None:
                 raise ValueError(f"nest_mirror: {n} does not fit on the centre line of a card {width} mm wide")
+            if n in prefer and first is not None and first[0][0] - best[0][0] <= slack_rows:
+                best = first                       # it reads the right way up for a little more height
             put(n, *best[1:])
             continue
         a, b = names
-        best = None
+        best = first = None
         for k in range(4):
             Ra, ma, maska, xa, ya, mida = turned(a, k)
             # the right part: the quarter turn that looks most like the left one's mirror image from
@@ -1380,10 +1388,15 @@ def nest_mirror(parts, pairs, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STE
                     continue
                 r = int(free[0])
                 key = (r + max(ha, hb), -ca, k)
+                got = (key, (Ra, ma, maska, xa, ya, r, ca), (Rb, mb, maskb, xb, yb, r, cb))
+                if k == 0 and (first is None or key < first[0]):
+                    first = got
                 if best is None or key < best[0]:
-                    best = (key, (Ra, ma, maska, xa, ya, r, ca), (Rb, mb, maskb, xb, yb, r, cb))
+                    best = got
         if best is None:
             raise ValueError(f"nest_mirror: the pair {a}, {b} does not fit a card {width} mm wide")
+        if a in prefer and first is not None and first[0][0] - best[0][0] <= slack_rows:
+            best = first                           # the left one reads the right way up, its twin mirrors it
         put(a, *best[1])
         put(b, *best[2])
     used = np.argwhere(canvas.any(axis=1))
@@ -1440,7 +1453,7 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
 
     With `pairs` (the (left, right) pairs of a card laid out by `nest_mirror`), the runners are
     mirrored too. They are drawn for the left half only, for the left part of each pair and the
-    left side of each centre part, may end on the centre line, and are then copied mirrored onto the
+    left side of each centre part, never cross the centre line, and are then copied mirrored onto the
     right half, so the frame is as symmetric as the parts. Each right part's holds are the mirror
     images of its left twin's, moved onto its own gap ring where the two outlines differ, and a
     centre part is held on both sides of the line.
@@ -1475,20 +1488,19 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
                 env[n] = unary_union([fps[n], flip(fps[n])])
         fps = env
     strict = {n: p.buffer(gap * 0.95) for n, p in fps.items()}
-    half = shapely_box(-1.0, -1.0, mid + width / 2.0, H + 1.0) if pairs else None
     frame_only = net
-    if pairs:
-        # a runner may end on the centre line, where its mirror image meets it
-        net = unary_union([net, LineString([(mid, 0.0), (mid, H)]).buffer(0.01)])
+    # ⛔ The centre line is no target. A runner ending on it meets only its own mirror image, and the
+    # two make a bar between parts that reaches the frame only if something else happens to cross
+    # it. Under one geometry library the test card had none, and two bars hung free. Every runner of
+    # the left half ends on what is already joined to the frame, and none crosses the line, so the
+    # web is joined by construction and so is its mirror image.
     axes = ((1, 0), (-1, 0), (0, 1), (0, -1))
     diagonals = tuple((dx * 0.7071067811865476, dy * 0.7071067811865476)
                       for dx in (1, -1) for dy in (1, -1))
 
     def clear(band, n):
-        if half is not None:
-            band = band.intersection(half)        # only the half that is drawn; the rest is the mirror
-            if band.is_empty:
-                return True
+        if pairs and band.bounds[2] > mid + 1e-6:
+            return False                          # the right half is the mirror image, never drawn
         own = fps[n].buffer(gap * 0.6)
         return not band.intersects(own) and not any(band.intersects(s) for k, s in strict.items() if k != n)
 
@@ -1544,6 +1556,7 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
         return best
 
     holds, weak = {}, []
+    runners = []                                   # every runner drawn, without the centre line
     # The columns and rows runners already run along. A runner that continues one of them reads as
     # one straight line through the card instead of a new short one beside it, so it is preferred
     # by `NEST_ALIGN_MM` of length, and its start is moved to where that line meets the part's gap.
@@ -1627,6 +1640,7 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
         bands = [b for _a, b in chosen if b is not None]
         if bands:
             net = unary_union([net] + bands)
+            runners.extend(bands)
         holds[n] = [(float(a.x), float(a.y)) for a, _b in chosen]
         if centre_part:
             holds[n] += [(2.0 * mid - x, y) for x, y in holds[n]]
@@ -1638,8 +1652,8 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
     if not pairs:
         return net, holds, weak
     # the left half drawn, the right half its mirror image
-    spine = LineString([(mid, 0.0), (mid, H)]).buffer(0.01)
-    drawn = net.difference(spine).intersection(shapely_box(-1.0, -1.0, mid, H + 1.0))
+    # the left half's runners and frame, cut exactly at the centre line, and their mirror image
+    drawn = unary_union([frame_only] + runners).intersection(shapely_box(-1.0, -1.0, mid, H + 1.0))
     for a, b in pairs:
         holds[b] = [(2.0 * mid - x, y) for x, y in holds.get(a, [])]
     # Every hold so far is on an envelope's gap ring. It steps onto its own part's ring by a short

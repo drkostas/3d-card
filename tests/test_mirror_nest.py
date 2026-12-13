@@ -126,6 +126,7 @@ def test_runners_clear_a_twin_that_is_not_an_exact_mirror(side, turn):
     parts["stick_r"] = turned(bumped(side), turn)
     placed, _moved, (W, H) = T.nest_mirror(parts, PAIRS, width=90.0)
     net, holds, _weak = T.web_runners(placed, W, H, pairs=PAIRS)
+    assert net.geom_type == "Polygon", [round(g.area, 1) for g in net.geoms]     # one web, nothing hangs free
     for n, m in placed.items():
         fp = T._outline(m)
         # a runner inside a part's gap fuses it to the frame, and no snip can free it
@@ -224,3 +225,15 @@ def test_a_twin_is_seated_on_its_pairs_face_when_both_faces_look_alike(monkeypat
     assert not groove_up(paired["l"])
     assert groove_up(alone["r"])                  # near miss: by its own score it lies groove up
     assert not groove_up(paired["r"])             # as a twin it lies like its pair
+
+
+def test_a_part_keeps_its_reading_turn_when_it_costs_little():
+    # an 8 by 16 mm part that reads standing up (prefer turn 0). Lying down it would sit 8 mm lower,
+    # less than NEST_UPRIGHT_SLACK, so it stays standing, as nest_outlines keeps it.
+    parts = kit()
+    parts["face"] = prism([(0, 0), (8, 0), (8, 16), (0, 16)])
+    prefer = {"face": 0.0}
+    placed, moved, (W, H) = T.nest_mirror(parts, PAIRS, width=90.0, prefer=prefer)
+    ex = placed["face"].extents
+    assert ex[1] > ex[0], ex
+    assert T.off_reading(moved, prefer) == []
