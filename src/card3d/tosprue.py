@@ -28,7 +28,9 @@ from collections import OrderedDict
 
 import numpy as np
 import trimesh
+from shapely import affinity as shapely_affinity
 from shapely.geometry import Point, Polygon, box as shapely_box
+from shapely.ops import unary_union
 
 from base3d.mesh import as_written as _as_written
 from base3d.mesh import surface_points as _surface_points
@@ -658,8 +660,44 @@ def _feature_floor(part_name, made, R):
     return floor
 
 
-def seated(parts, made, verbose=False):
+def _seat_sig(mesh):
+    """How a seated part looks on the card, turned anyhow: its height and its outline's two sides."""
+    fp = _outline(mesh)
+    rect = np.asarray(fp.minimum_rotated_rectangle.exterior.coords)[:4]
+    sides = sorted(float(np.linalg.norm(rect[(i + 1) % 4] - rect[i])) for i in range(2))
+    return np.array([float(mesh.bounds[1][2] - mesh.bounds[0][2])] + sides)
+
+
+def _twin_off(a, b, mirror=True, step_deg=10.0, cell=0.5, n=6000):
+    """How unlike `b` is to `a`'s mirror image from above, at the turn about Z that matches best.
+
+    Height maps (`_relief`) over a full circle of turns, `step_deg` apart. Height and outline alone
+    (`_seat_sig`) cannot tell a flat part on one face from the same part on its other face, which
+    has the same height and outline and still shows its other side.
+    """
+    pa = np.asarray(_surface_points(a, n, seed=7), float)
+    pb = np.asarray(_surface_points(b, n, seed=7), float)
+    ca, cb = _outline(a).centroid, _outline(b).centroid
+    ax, ay = pa[:, 0] - ca.x, pa[:, 1] - ca.y
+    if mirror:
+        ax = -ax
+    az, bz = pa[:, 2] - float(a.bounds[0][2]), pb[:, 2] - float(b.bounds[0][2])
+    bx, by = pb[:, 0] - cb.x, pb[:, 1] - cb.y
+    want = _heights(ax, ay, az, cell)
+    best = np.inf
+    for t in np.radians(np.arange(0.0, 360.0, step_deg)):
+        c, s_ = np.cos(t), np.sin(t)
+        best = min(best, _relief_off(want, _heights(c * bx - s_ * by, s_ * bx + c * by, bz, cell)))
+    return best
+
+
+def seated(parts, made, verbose=False, twins=None):
     """Sit every part on a face it can rest on, then shave that face flat.
+
+    `twins` maps a part to the twin it should copy ({right: left}, as in `nest_mirror`'s pairs). The
+    left part is seated by its score, and the right one on whichever of its faces makes it look most
+    like the left one's mirror image (the same height and outline), so a pair lies the same way on
+    the card even when the two are not exact mirror images and their scores pick different faces.
 
     The flat sole lets orientation serve the posts. Bed contact and post direction otherwise pull
     against each other. A flat sole gives a rounded part a real first layer in any orientation,
@@ -669,8 +707,12 @@ def seated(parts, made, verbose=False):
     is already the gate-mark side. The alternative is splitting rounded parts and gluing them.
     """
     out, log, notes_bad = {}, [], []
-    for n, m in parts.items():
+    twins = {b: a for b, a in (twins or {}).items() if b in parts and a in parts}
+    order = [n for n in parts if n not in twins] + [n for n in parts if n in twins]
+    for n in order:
+        m = parts[n]
         best = None
+        tried = []
         named = REST.get(n)
         dirs = ([np.asarray(v, float) / max(float(np.linalg.norm(v)), 1e-12) for v in named]
                 if named else rest_orientations(m))
@@ -728,8 +770,20 @@ def seated(parts, made, verbose=False):
                      - (tilt / 90.0) * 1.0
                      - starved * 1.5
                      - rep["support_frac"] * 0.8)
+            tried.append((score, s, T, a, d, tilt, rep["support_frac"]))
             if best is None or score > best[0]:
-                best = (score, s, T, a, d, tilt, rep["support_frac"])
+                best = tried[-1]
+        if n in twins and twins[n] in out and tried:
+            pair = out[twins[n]]
+            want = _seat_sig(pair)
+            near = [(float(np.abs(_seat_sig(t[1]) - want).sum()), t) for t in tried]
+            closest = min(k for k, _t in near)
+            # Height and outline first, which is cheap and turns anyhow, then the height maps of the
+            # faces that pass, which see which side is up. The best scored of the closest wins.
+            close = [t for k, t in near if k <= closest + 2.0]
+            offs = [(_twin_off(pair, t[1]), t) for t in close]
+            least = min(o for o, _t in offs)
+            best = max((t for o, t in offs if o <= least * 1.05 + 1e-6), key=lambda t: t[0])
         if best is None:
             out[n] = m
             continue
@@ -763,6 +817,8 @@ def seated(parts, made, verbose=False):
     if notes_bad:
         print(f"  ! seating left {', '.join(notes_bad)} not a volume and the repair did not take, "
               f"the card union will fail and leave every part loose")
+    out = {n: out[n] for n in parts if n in out}           # in the order the parts came
+    log.sort(key=lambda r: list(parts).index(r["part"]))
     return out, log
 
 
@@ -1154,6 +1210,228 @@ def nest_outlines(parts, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, fr
     return placed, moved, (width + 2 * frame_w, H)
 
 
+
+def _straight_turn(mesh):
+    """The turn about Z (radians) that lays a part's longest side along the card's Y axis.
+
+    A part set at whatever angle packs tightest reads as scattered. Turned so its long side runs
+    straight along or across the card, two parts of one shape read as a pair and the card as laid
+    out on purpose. The long side is the long side of the smallest rectangle round the outline.
+    """
+    rect = _outline(mesh).minimum_rotated_rectangle
+    xy = np.asarray(rect.exterior.coords)[:4]
+    edges = [xy[(i + 1) % 4] - xy[i] for i in range(2)]
+    long = max(edges, key=lambda e: float(np.hypot(*e)))
+    return float(np.pi / 2.0 - np.arctan2(long[1], long[0]))
+
+
+def _relief(mesh, mirror=False, cell=0.5, n=6000):
+    """A part's top-down height map about the middle of its outline: {(column, row): highest z}.
+
+    Two turns of a part can share an outline (a C seen edge-on and face-on, a square plate with a
+    fin on one edge) and still look nothing alike on the card. The height over each spot tells them
+    apart. With `mirror`, the map of the part's mirror image (x reversed).
+    """
+    pts = np.asarray(_surface_points(mesh, n, seed=7), float)
+    o = _outline(mesh).centroid
+    x = pts[:, 0] - o.x
+    if mirror:
+        x = -x
+    return _heights(x, pts[:, 1] - o.y, pts[:, 2] - float(mesh.bounds[0][2]), cell)
+
+
+def _heights(x, y, z, cell):
+    """The highest z in each `cell`-sized square: {(column, row): z}."""
+    k = np.stack([np.floor(x / cell), np.floor(y / cell)], axis=1).astype(np.int64)
+    order = np.lexsort((-z, k[:, 1], k[:, 0]))           # highest point of each cell first
+    k, z = k[order], z[order]
+    first = np.r_[True, np.any(k[1:] != k[:-1], axis=1)]
+    return {tuple(int(v) for v in q): float(h) for q, h in zip(k[first], z[first])}
+
+
+def _relief_off(a, b):
+    """How far apart two height maps are: the height difference summed over every cell either has."""
+    return sum(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in set(a) | set(b))
+
+
+def nest_mirror(parts, pairs, width=100.0, corridor=NEST_CORRIDOR, step=NEST_STEP, frame_w=NEST_FRAME_W,
+                top=0.0, prefer=None):
+    """Lay the parts out symmetrically about the card's centre line: (placed, moved, (W, H)).
+
+    `pairs` lists (left, right) parts that mirror each other (a left and a right arm, two of four
+    wheels). Every other part is a centre part and stands with the middle of its outline on the
+    centre line. The right part of a pair stands where the left one's mirror image stands, turned to
+    the quarter turn that looks most like that mirror image from above (its height map, `_relief`). Every part is first turned
+    straight (`_straight_turn`), or to its turn in `prefer` (radians about Z) when it has one, and
+    is then tried only in quarter turns, so it lies straight along or across the card. A part in
+    `prefer` keeps that reading turn unless another quarter turn sits more than
+    `NEST_UPRIGHT_SLACK` lower, as in `nest_outlines`, so a head reads face up where space allows.
+
+    Largest first, a centre part takes the lowest place on the centre line where it overlaps nothing,
+    and a pair takes the lowest place where both halves fit and then the one nearest the centre line,
+    so the middle fills before the sides. Each outline is grown by `corridor` (a number, or a mapping
+    of part name to its own), so two parts stand far enough apart for a runner. `width` is the inside
+    of the frame and `top` reserves room along the top edge (a name plate).
+
+    A turn about Z keeps the face each part rests on, so it changes nothing about how it prints.
+    Use `mirror_report` to measure how symmetric the result is.
+    """
+    prefer = prefer or {}
+    pairs = [tuple(p) for p in pairs]
+    paired = [n for p in pairs for n in p]
+    for n in paired:
+        if n not in parts:
+            raise ValueError(f"nest_mirror: {n} is named in a pair but is not a part")
+    if len(set(paired)) != len(paired):
+        raise ValueError("nest_mirror: a part is named in more than one pair")
+    from scipy.signal import fftconvolve
+    from shapely import contains_xy
+    cols = int(round(width / step))
+    canvas = np.zeros((int(1200 / step), cols), bool)
+
+    def grow(n):
+        return corridor.get(n, NEST_CORRIDOR) if isinstance(corridor, dict) else corridor
+
+    if isinstance(corridor, dict):
+        # room given to one half of a pair goes to both, or the pair stops mirroring
+        corridor = dict(corridor)
+        for a, b in pairs:
+            if a in corridor or b in corridor:
+                corridor[a] = corridor[b] = max(grow(a), grow(b))
+
+    def turned(n, k):
+        m0 = parts[n]
+        base = float(prefer[n]) if n in prefer else _straight_turn(m0)
+        R = trimesh.transformations.rotation_matrix(base + k * np.pi / 2, [0, 0, 1], m0.bounds.mean(axis=0))
+        m = m0.copy()
+        m.apply_transform(R)
+        fp = _outline(m).buffer(grow(n))
+        x0, y0, x1, y1 = fp.bounds
+        xs = x0 + (np.arange(int((x1 - x0) / step) + 1) + 0.5) * step
+        ys = y0 + (np.arange(int((y1 - y0) / step) + 1) + 0.5) * step
+        X, Y = np.meshgrid(xs, ys)
+        mask = contains_xy(fp, X, Y)
+        # the outline's own middle, in raster columns from the mask's left edge
+        ox0, _oy0, ox1, _oy1 = _outline(m).bounds
+        mid = ((ox0 + ox1) / 2.0 - x0) / step
+        return R, m, mask, x0, y0, mid
+
+    def hits_of(mask):
+        return fftconvolve(canvas.astype(float), mask[::-1, ::-1].astype(float), mode="valid") > 0.5
+
+    placed, moved = {}, {}
+
+    def put(n, R, m, mask, x0, y0, r, cc):
+        h, w = mask.shape
+        canvas[r:r + h, cc:cc + w] |= mask
+        by = [frame_w + cc * step - x0, frame_w + r * step - y0, -float(m.bounds[0][2])]
+        moved[n] = _slide(m, by, R)
+        placed[n] = m
+
+    units = [("pair", p) for p in pairs] + [("centre", (n,)) for n in parts if n not in paired]
+    units.sort(key=lambda u: -sum(_outline(parts[n]).area for n in u[1]))
+    centre_col = cols / 2.0
+    slack_rows = NEST_UPRIGHT_SLACK / step         # as nest_outlines, a reading turn is kept within this
+    for kind, names in units:
+        if kind == "centre":
+            n = names[0]
+            best = first = None
+            for k in range(4):
+                R, m, mask, x0, y0, mid = turned(n, k)
+                h, w = mask.shape
+                cc = int(round(centre_col - mid))
+                if w > cols or cc < 0 or cc + w > cols:
+                    continue
+                hits = hits_of(mask)
+                free = np.flatnonzero(~hits[:, cc])
+                if not len(free):
+                    continue
+                key = (int(free[0]) + h, k)
+                got = (key, R, m, mask, x0, y0, int(free[0]), cc)
+                if k == 0:
+                    first = got
+                if best is None or key < best[0]:
+                    best = got
+            if best is None:
+                raise ValueError(f"nest_mirror: {n} does not fit on the centre line of a card {width} mm wide")
+            if n in prefer and first is not None and first[0][0] - best[0][0] <= slack_rows:
+                best = first                       # it reads the right way up for a little more height
+            put(n, *best[1:])
+            continue
+        a, b = names
+        best = first = None
+        for k in range(4):
+            Ra, ma, maska, xa, ya, mida = turned(a, k)
+            # the right part: the quarter turn that looks most like the left one's mirror image from
+            # above, by height as well as outline (`_relief`)
+            want = _relief(ma, mirror=True)
+            twin = None
+            for j in range(4):
+                Rb, mb, maskb, xb, yb, midb = turned(b, j)
+                off = _relief_off(want, _relief(mb))
+                if twin is None or off < twin[0]:
+                    twin = (off, Rb, mb, maskb, xb, yb, midb)
+            _off, Rb, mb, maskb, xb, yb, midb = twin
+            ha, wa = maska.shape
+            hb, wb = maskb.shape
+            hits_a, hits_b = hits_of(maska), hits_of(maskb)
+            rows = min(hits_a.shape[0], hits_b.shape[0])
+            for ca in range(0, cols - wa + 1):
+                # the right part's middle stands as far right of the centre line as the left one's is left
+                cb = int(round(cols - (ca + mida) - midb))
+                if cb < 0 or cb + wb > cols or ca + mida > centre_col or cb + midb < centre_col:
+                    continue
+                if ca + wa > cb:
+                    continue                   # the halves stand side by side at one height, never overlapping
+                free = np.flatnonzero(~(hits_a[:rows, ca] | hits_b[:rows, cb]))
+                if not len(free):
+                    continue
+                r = int(free[0])
+                key = (r + max(ha, hb), -ca, k)
+                got = (key, (Ra, ma, maska, xa, ya, r, ca), (Rb, mb, maskb, xb, yb, r, cb))
+                if k == 0 and (first is None or key < first[0]):
+                    first = got
+                if best is None or key < best[0]:
+                    best = got
+        if best is None:
+            raise ValueError(f"nest_mirror: the pair {a}, {b} does not fit a card {width} mm wide")
+        if a in prefer and first is not None and first[0][0] - best[0][0] <= slack_rows:
+            best = first                           # the left one reads the right way up, its twin mirrors it
+        put(a, *best[1])
+        put(b, *best[2])
+    used = np.argwhere(canvas.any(axis=1))
+    H = frame_w + (int(used.max()) + 1) * step + top + frame_w
+    return placed, moved, (width + 2 * frame_w, H)
+
+
+def mirror_report(placed, pairs, W):
+    """How symmetric a laid-out card is about its centre line x = W / 2.
+
+    For each pair, how far the right part's middle is from the mirror image of the left one's
+    (`off_mm`, across and along the card), and how different the right outline is from the left
+    one's mirror image, as a share of the left one's area (`shape`). For each centre part, how far
+    the middle of its outline is from the centre line (`centre_off_mm`). `whole` is the share of the
+    card's whole footprint that its mirror image does not cover, 0 for a perfectly symmetric card.
+    """
+    mid = W / 2.0
+    out = {"pairs": [], "centre": [], "whole": None}
+    paired = {n for p in pairs for n in p}
+    for a, b in pairs:
+        oa, ob = _outline(placed[a]), _outline(placed[b])
+        ma = shapely_affinity.scale(oa, xfact=-1.0, origin=(mid, 0.0))
+        off = (float(ob.centroid.x - ma.centroid.x), float(ob.centroid.y - ma.centroid.y))
+        shape = float(ma.symmetric_difference(ob).area / max(oa.area, 1e-9))
+        out["pairs"].append({"pair": [a, b], "off_mm": [round(off[0], 2), round(off[1], 2)],
+                             "shape": round(shape, 3)})
+    for n in placed:
+        if n not in paired:
+            x0, _y0, x1, _y1 = _outline(placed[n]).bounds
+            out["centre"].append({"part": n, "centre_off_mm": round((x0 + x1) / 2.0 - mid, 2)})
+    whole = unary_union([_outline(m) for m in placed.values()])
+    mirrored = shapely_affinity.scale(whole, xfact=-1.0, origin=(mid, 0.0))
+    out["whole"] = round(float(whole.difference(mirrored).area / max(whole.area, 1e-9)), 3)
+    return out
+
 def _hold_count(outline):
     x0, y0, x1, y1 = outline.bounds
     size = max(x1 - x0, y1 - y0)
@@ -1161,7 +1439,7 @@ def _hold_count(outline):
 
 
 def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FRAME_W,
-                corner=NEST_CORNER, extra=None):
+                corner=NEST_CORNER, extra=None, pairs=None):
     """The runners of a nested card: (network, holds, weak).
 
     `network` is one 2D shape (shapely): the outer frame, `extra` (a name plate) and thin straight
@@ -1172,6 +1450,13 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
     `HOLD_SPREAD_DEG` apart where its outline allows. `holds` maps each part to its hold points (on
     the `gap` ring, where its gates go). `weak` names the parts held at fewer than two points or not
     spread round, the parts that could swing on the card.
+
+    With `pairs` (the (left, right) pairs of a card laid out by `nest_mirror`), the runners are
+    mirrored too. They are drawn for the left half only, for the left part of each pair and the
+    left side of each centre part, never cross the centre line, and are then copied mirrored onto the
+    right half, so the frame is as symmetric as the parts. Each right part's holds are the mirror
+    images of its left twin's, moved onto its own gap ring where the two outlines differ, and a
+    centre part is held on both sides of the line.
     """
     from shapely.geometry import LineString
     from shapely.ops import nearest_points, unary_union
@@ -1180,12 +1465,42 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
     net = outer.difference(outer.buffer(-frame_w))
     if extra is not None:
         net = unary_union([net, extra])
+    mid = W / 2.0
+    rights = {b for _a, b in pairs} if pairs else set()
+    lefts = {a for a, _b in pairs} if pairs else set()
+    own_fps = fps
+    if pairs:
+        # The runners of the left half are copied onto the right, so they must clear the right
+        # parts too. A twin is rarely an exact mirror image (a right leg bent a little more than the
+        # left), so runners drawn round the left part alone can run into its twin once copied, and
+        # a runner inside a part fuses it to the frame. So the left half is drawn round each part's
+        # envelope, the part together with its twin's mirror image (a centre part with its own), and
+        # the right half's envelopes are the mirror images of those. Each hold then steps from the
+        # envelope onto its own part's gap ring.
+        def flip(g):
+            return shapely_affinity.scale(g, xfact=-1.0, origin=(mid, 0.0))
+        env = {}
+        for a, b in pairs:
+            env[a] = unary_union([fps[a], flip(fps[b])])
+            env[b] = flip(env[a])
+        for n in fps:
+            if n not in env:
+                env[n] = unary_union([fps[n], flip(fps[n])])
+        fps = env
     strict = {n: p.buffer(gap * 0.95) for n, p in fps.items()}
+    frame_only = net
+    # ⛔ The centre line is no target. A runner ending on it meets only its own mirror image, and the
+    # two make a bar between parts that reaches the frame only if something else happens to cross
+    # it. Under one geometry library the test card had none, and two bars hung free. Every runner of
+    # the left half ends on what is already joined to the frame, and none crosses the line, so the
+    # web is joined by construction and so is its mirror image.
     axes = ((1, 0), (-1, 0), (0, 1), (0, -1))
     diagonals = tuple((dx * 0.7071067811865476, dy * 0.7071067811865476)
                       for dx in (1, -1) for dy in (1, -1))
 
     def clear(band, n):
+        if pairs and band.bounds[2] > mid + 1e-6:
+            return False                          # the right half is the mirror image, never drawn
         own = fps[n].buffer(gap * 0.6)
         return not band.intersects(own) and not any(band.intersects(s) for k, s in strict.items() if k != n)
 
@@ -1241,17 +1556,25 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
         return best
 
     holds, weak = {}, []
+    runners = []                                   # every runner drawn, without the centre line
     # The columns and rows runners already run along. A runner that continues one of them reads as
     # one straight line through the card instead of a new short one beside it, so it is preferred
     # by `NEST_ALIGN_MM` of length, and its start is moved to where that line meets the part's gap.
     lines_x, lines_y = [], []
     for n in sorted(fps, key=lambda k: -fps[k].area):
+        if n in rights:
+            continue                              # held by the mirror image of its left twin's runners
         p = fps[n]
         want = _hold_count(p)
+        centre_part = bool(pairs) and n not in lefts
+        if centre_part:
+            want = max(1, -(-want // 2))          # each hold on the left side is mirrored to the right
         ring = p.buffer(gap).exterior
         c = np.asarray(p.centroid.coords[0])
         starts = [ring.interpolate(t) for t in np.linspace(0.0, ring.length, max(int(ring.length), 16),
                                                             endpoint=False)]
+        if centre_part:
+            starts = [q for q in starts if q.x <= mid - sprue.MIN_GATE_SEP / 2.0]
         x0, y0, x1, y1 = ring.bounds
         for lx in lines_x:
             if x0 < lx < x1:
@@ -1317,10 +1640,49 @@ def web_runners(placed, W, H, gap=NEST_GAP, width=NEST_RUNNER_W, frame_w=NEST_FR
         bands = [b for _a, b in chosen if b is not None]
         if bands:
             net = unary_union([net] + bands)
+            runners.extend(bands)
         holds[n] = [(float(a.x), float(a.y)) for a, _b in chosen]
-        widest = max((abs((angle(a1) - angle(a2) + 180.0) % 360.0 - 180.0)
-                      for i, (a1, _b1) in enumerate(chosen) for a2, _b2 in chosen[i + 1:]), default=0.0)
-        if len(chosen) < 2 or widest < HOLD_SPREAD_DEG * 0.9:
+        if centre_part:
+            holds[n] += [(2.0 * mid - x, y) for x, y in holds[n]]
+        if not pairs:
+            widest = max((abs((angle(a1) - angle(a2) + 180.0) % 360.0 - 180.0)
+                          for i, (a1, _b1) in enumerate(chosen) for a2, _b2 in chosen[i + 1:]), default=0.0)
+            if len(chosen) < 2 or widest < HOLD_SPREAD_DEG * 0.9:
+                weak.append(n)
+    if not pairs:
+        return net, holds, weak
+    # the left half drawn, the right half its mirror image
+    # the left half's runners and frame, cut exactly at the centre line, and their mirror image
+    drawn = unary_union([frame_only] + runners).intersection(shapely_box(-1.0, -1.0, mid, H + 1.0))
+    for a, b in pairs:
+        holds[b] = [(2.0 * mid - x, y) for x, y in holds.get(a, [])]
+    # Every hold so far is on an envelope's gap ring. It steps onto its own part's ring by a short
+    # link. The hold is outside that ring (the envelope holds the part), and a straight line from a
+    # point outside a shape to the nearest point of its boundary never enters the shape, so a link
+    # cannot touch its part.
+    links = []
+    for n, pts in holds.items():
+        ring = own_fps[n].buffer(gap).exterior
+        got = []
+        for x, y in pts:
+            q = Point(x, y)
+            on = ring.interpolate(ring.project(q))
+            d = q.distance(on)
+            if d > 0.05:
+                # flat at the ring like every runner end, since a round end would reach into the
+                # gap, and started half a width back so it overlaps the runner it leaves
+                v = (np.asarray(on.coords[0]) - np.asarray(q.coords[0])) / d
+                back = np.asarray(q.coords[0]) - v * width / 2.0
+                links.append(LineString([tuple(back), (on.x, on.y)]).buffer(width / 2.0, cap_style=2))
+            got.append((float(on.x), float(on.y)))
+        holds[n] = got
+    net = unary_union([frame_only, drawn, flip(drawn)] + links)
+    for n, pts in holds.items():
+        c = np.asarray(own_fps[n].centroid.coords[0])
+        ang = [float(np.degrees(np.arctan2(y - c[1], x - c[0]))) for x, y in pts]
+        widest = max((abs((a1 - a2 + 180.0) % 360.0 - 180.0) for i, a1 in enumerate(ang) for a2 in ang[i + 1:]),
+                     default=0.0)
+        if len(pts) < 2 or widest < HOLD_SPREAD_DEG * 0.9:
             weak.append(n)
     return net, holds, weak
 
@@ -1345,12 +1707,17 @@ def name_plate(text, W, H, frame_w=NEST_FRAME_W, height=FRAME_T):
     return plate, solids
 
 
-def number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, reach=10.0):
+def number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, reach=10.0, pairs=None,
+                mid=None):
     """`_number_tags`, and for any part left without a tag, a second try at four times the reach.
 
     A tag must sit at least `NEST_TAG_OWN` nearer its own part than any other, so the number cannot
     send a reader to the wrong part. Only a part that finds no such place within four times the
     reach gets a tag without that rule, as near its own part as there is room for.
+
+    With `pairs` and `mid` (a card laid out by `nest_mirror`, mirrored about x = `mid`), each pair's
+    tags are mirror images where a place exists for both, and a centre part's tag stands on the
+    centre line where it can.
     """
     out, missing = {}, list(numbers)
     for r, own in ((reach, NEST_TAG_OWN), (reach * 4.0, NEST_TAG_OWN), (reach * 4.0, None)):
@@ -1358,7 +1725,7 @@ def number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, r
             break
         taken = [plate for plate, _s in out.values()]
         more, missing = _number_tags(placed, {n: numbers[n] for n in missing}, network, shape, gap, z,
-                                     r, taken=taken, own=own)
+                                     r, taken=taken, own=own, pairs=pairs, mid=mid)
         out.update(more)
     return out, missing
 
@@ -1457,7 +1824,7 @@ def tag_clearance(tags, placed):
 
 
 def _number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, reach=10.0, taken=(),
-                 own=None):
+                 own=None, pairs=None, mid=None):
     """A number tag for each part: a small plate on or beside a runner near the part, with the part's
     number standing on it, as on a moulded frame (whose square tags sit at runner junctions). A tag
     keeps the gap from every part, joins the runners, stays inside `shape` (the card's outline) when
@@ -1478,13 +1845,43 @@ def _number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, 
     taken = [t.buffer(NEST_TAG_APART) for t in taken]
     # the parts with the least room round them choose first
     room = {n: network.intersection(fps[n].buffer(gap + reach)).area for n in numbers}
-    for n, i in sorted(numbers.items(), key=lambda kv: (room.get(kv[0], 0.0), kv[1])):
-        stamp = number_stamp(str(i), [0.0, 0.0, z - MARK_SINK], depth=MARK_DEPTH + MARK_SINK)
+    mirrored = pairs is not None and mid is not None
+    twin = {a: b for a, b in (pairs or ()) if a in numbers and b in numbers} if mirrored else {}
+    in_pair = set(twin) | set(twin.values()) | {n for pr in (pairs or ()) for n in pr}
+
+    def fits(plate, n):
+        if plate.intersects(strict) or any(plate.intersects(o) for o in taken):
+            return False
+        if plate.intersection(network).area < 1.0 or (shape is not None and not shape.contains(plate)):
+            return False
+        if own is not None and others[n] is not None and plate.distance(fps[n]) + own > plate.distance(others[n]):
+            return False
+        return True
+
+    def stamp_for(n):
+        st = number_stamp(str(numbers[n]), [0.0, 0.0, z - MARK_SINK], depth=MARK_DEPTH + MARK_SINK)
+        if st is None:
+            return None, 0.0, 0.0
+        sx, sy = (st.bounds[1] - st.bounds[0])[:2]
+        return st, sx + 1.6, sy + 1.6
+
+    def put(n, stamp, plate, q):
+        taken.append(plate.buffer(NEST_TAG_APART))
+        stamp.apply_translation([q[0] - (stamp.bounds[0][0] + stamp.bounds[1][0]) / 2.0,
+                                 q[1] - (stamp.bounds[0][1] + stamp.bounds[1][1]) / 2.0, 0.0])
+        out[n] = (plate, stamp)
+
+    order = sorted(numbers.items(), key=lambda kv: (room.get(kv[0], 0.0), kv[1]))
+    if twin:
+        # a right part is tagged together with its left twin, at the mirror image of its place
+        order = [kv for kv in order if kv[0] not in twin.values()]
+    queue, solo = list(order), set()
+    while queue:
+        n, i = queue.pop(0)
+        stamp, tw, th = stamp_for(n)
         if stamp is None:
             missing.append(n)
             continue
-        sx, sy = (stamp.bounds[1] - stamp.bounds[0])[:2]
-        tw, th = sx + 1.6, sy + 1.6
         near = network.intersection(fps[n].buffer(gap + reach))
         spots = []
         # on the runners near the part, and in the open just beside it
@@ -1498,21 +1895,45 @@ def _number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, 
             ring = fps[n].buffer(gap + tw / 2.0 + k).exterior
             spots += [np.asarray(ring.interpolate(t).coords[0])
                       for t in np.linspace(0.0, ring.length, max(int(ring.length), 12), endpoint=False)]
+        b = None if n in solo else twin.get(n)
+        centre = mirrored and n not in in_pair
+        if centre:
+            # the same places moved onto the centre line, preferred when they are free
+            spots += [np.array([mid, q[1]]) for q in spots]
+        if b is not None:
+            bstamp, btw, bth = stamp_for(b)
         best = None
         for q in spots:
             plate = shapely_box(q[0] - tw / 2, q[1] - th / 2, q[0] + tw / 2, q[1] + th / 2)
-            if plate.intersects(strict) or any(plate.intersects(o) for o in taken):
+            if not fits(plate, n):
                 continue
-            if plate.intersection(network).area < 1.0 or (shape is not None and not shape.contains(plate)):
-                continue
-            if own is not None and others[n] is not None and \
-                    plate.distance(fps[n]) + own > plate.distance(others[n]):
-                continue
+            bplate = None
+            if b is not None:
+                if bstamp is None:
+                    continue
+                bq = np.array([2.0 * mid - q[0], q[1]])
+                bplate = shapely_box(bq[0] - btw / 2, bq[1] - bth / 2, bq[0] + btw / 2, bq[1] + bth / 2)
+                if bplate.intersects(plate.buffer(NEST_TAG_APART)) or not fits(bplate, b):
+                    continue
             score = plate.distance(fps[n]) + 0.05 * (q[1] - float(fps[n].bounds[1]))
             if shape is not None and plate.intersects(shape.exterior.buffer(NEST_FRAME_W + 0.5)):
                 score += 6.0          # a tag on the outer frame reads as the card's, not the part's
+            if centre and abs(q[0] - mid) < 1e-6:
+                score -= 2.0          # on the centre line, so the card stays symmetric
             if best is None or score < best[0]:
-                best = (score, plate, q)
+                best = (score, plate, q, bplate)
+        if b is not None:
+            if best is not None:
+                _s, plate, q, bplate = best
+                put(n, stamp, plate, q)
+                put(b, bstamp, bplate, np.array([2.0 * mid - q[0], q[1]]))
+                continue
+            # no mirrored place for both: each is tagged on its own, the twin straight after
+            solo.add(n)
+            queue[0:0] = [(n, i), (b, numbers[b])]
+            continue
+        if best is not None:
+            best = best[:3]
         if best is None and own is not None and others[n] is not None:
             # out in the open beside the part, joined to the nearest runner by a short stub
             for k in (1.0, 3.0, 5.0):
@@ -1540,10 +1961,7 @@ def _number_tags(placed, numbers, network, shape=None, gap=NEST_GAP, z=FRAME_T, 
             missing.append(n)
             continue
         _s, plate, q = best
-        taken.append(plate.buffer(NEST_TAG_APART))
-        stamp.apply_translation([q[0] - (stamp.bounds[0][0] + stamp.bounds[1][0]) / 2.0,
-                                 q[1] - (stamp.bounds[0][1] + stamp.bounds[1][1]) / 2.0, 0.0])
-        out[n] = (plate, stamp)
+        put(n, stamp, plate, q)
     return out, missing
 
 
@@ -1633,7 +2051,8 @@ def lay_out(parts, inner_w=200.0):
 # centre of mass projects inside its contact footprint) does not need one, so it is off by default.
 def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True, seat=True,
           anatomical=True, source=None, base_for=None, rows=None, down=None, across=None, bed=None,
-          upright=None, cross=False, nest=False, nest_width=100.0, plate=None, nest_near=None):
+          upright=None, cross=False, nest=False, nest_width=100.0, plate=None, nest_near=None,
+          nest_pairs=None):
     # the parts, the joints between them and the notes come from the caller's source
     if source is None:
         raise ValueError("build() needs source=: a callable returning (parts, made, notes)")
@@ -1652,7 +2071,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         # Each part needs its own first layer. The frame does not hold parts down at the start of
         # a print, because a gate at 2 mm height does not exist yet when layer 1 goes down. Parts
         # with under about 5 mm2 of first layer are dragged off the plate by the nozzle.
-        parts, seat_log = seated(parts, made)
+        parts, seat_log = seated(parts, made, twins={b: a for a, b in (nest_pairs or ())})
     elif orient:
         parts, orient_log = oriented(parts, made)
     # The reading-order layout is the default, because a kit that can be assembled without
@@ -1686,12 +2105,18 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         twins = same_shape(parts)
         tries = []
         for _try in range(NEST_TRIES):
-            placed, moved, (W, H) = nest_outlines(parts, nest_width, top=PLATE_H if plate else 0.0,
-                                                  corridor=dict(room), prefer=reads, near=nest_near)
+            if nest_pairs:
+                placed, moved, (W, H) = nest_mirror(parts, nest_pairs, nest_width,
+                                                    top=PLATE_H if plate else 0.0, corridor=dict(room),
+                                                    prefer=reads)
+            else:
+                placed, moved, (W, H) = nest_outlines(parts, nest_width, top=PLATE_H if plate else 0.0,
+                                                      corridor=dict(room), prefer=reads, near=nest_near)
             plate_poly, plate_text = name_plate(plate, W, H) if plate else (None, [])
-            net, holds, weak = web_runners(placed, W, H, extra=plate_poly)
+            net, holds, weak = web_runners(placed, W, H, extra=plate_poly, pairs=nest_pairs or None)
             outer = shapely_box(0.0, 0.0, W, H).buffer(-NEST_CORNER).buffer(NEST_CORNER)
-            tags, untagged = number_tags(placed, numbers, net, shape=outer)
+            tags, untagged = number_tags(placed, numbers, net, shape=outer, pairs=nest_pairs or None,
+                                         mid=W / 2.0 if nest_pairs else None)
             crowded = sorted(set(weak) | set(_unclear_tags(tags, placed)) | set(untagged))
             tries.append(((len(weak), len(crowded), len(off_reading(moved, reads)), H, _try),
                           (placed, moved, W, H, plate_poly, plate_text, net, holds, weak, outer, tags,
