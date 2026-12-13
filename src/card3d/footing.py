@@ -272,6 +272,20 @@ PROP_MIN_LINES = 2
 PROP_MAX_SLENDER = 8.0
 
 
+def _prop_top(z: float, gap_z: float, layer: float) -> float:
+    """Where a prop under an underside at height `z` stops, on the slicer's own layers.
+
+    A slicer cuts layer k (from `(k - 1) * layer` to `k * layer`, counted from the plate) at its
+    middle height, so the part above first prints in the first layer whose middle is over `z`. The
+    prop fills every layer up to `gap_z` (in whole layers, at least one) below that one and stops
+    on a layer boundary, so exactly that many layers stay empty. Stopping at `z - gap_z` instead
+    leaves two empty layers whenever `z` sits in the upper half of a layer.
+    """
+    first = int(np.floor(z / layer + 0.5 - 1e-6)) + 1
+    gap = max(1, int(round(gap_z / layer)))
+    return max(0.0, (first - 1 - gap) * layer)
+
+
 def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_mm2: float = PROP_MIN_MM2,
           above: float = PROP_ABOVE, flat: float = 0.9, layer: float = 0.2, bridged: float = PROP_BRIDGED,
           line_w: float = 0.42):
@@ -281,6 +295,8 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
     first layer is then laid over nothing, and it sags into loose loops. A prop is a column under
     that underside, shaped like it, standing on the plate and stopping `gap_z` (one empty layer)
     short of it, so the part prints on it the way it prints on a support and the prop breaks away.
+    The prop stops on the slicer's layer grid (`layer` thick from the plate up), so exactly that
+    many layers stay empty wherever the underside sits inside a layer (`_prop_top`).
 
     `meshes` is every body of the card on the plate, in one frame; the lowest point of them all is
     the plate. An underside counts when its faces point down within acos(`flat`) of straight down and
@@ -313,14 +329,20 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
             faces = sel[bands == b]
             tris = [Polygon(t[:, :2]).buffer(0) for t in m.triangles[faces]]
             whole = unary_union([t for t in tris if not t.is_empty])
-            z = float(np.min(m.triangles[faces][:, :, 2]))
-            top = z - gap_z
-            under = unary_union([_cut(o, z - 2.0 * layer) for o in rel])
+            fc = np.asarray(c[faces][:, :2], float)
             # each separate underside at this height is judged on its own: a roof inside one part
             # and a ledge beside another can share a height and nothing else
             for foot in getattr(whole, "geoms", [whole]):
                 if foot.is_empty or foot.area < min_mm2:
                     continue
+                # ⛔ ITS OWN HEIGHT, NOT THE BAND'S. A band is every downward face within half a layer
+                # of one height anywhere on the card, so the lowest face in it can belong to another
+                # underside. A tube at 6.30 mm shared a band with a small ledge at 6.22 mm, took 6.22
+                # as its height, and its prop stopped two empty layers under it.
+                own = shapely.contains_xy(foot.buffer(1e-3), fc[:, 0], fc[:, 1])
+                z = float(np.min(m.triangles[faces[own] if own.any() else faces][:, :, 2]))
+                top = _prop_top(z, gap_z, layer)
+                under = unary_union([_cut(o, z - 2.0 * layer) for o in rel])
                 edge = foot.buffer(line_w).difference(foot)
                 on = float(edge.intersection(under).area) / max(float(edge.area), 1e-9)
                 if on >= bridged:
