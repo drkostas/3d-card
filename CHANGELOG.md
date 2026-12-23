@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.0
+
+Cards the layout got wrong, each with a test that fails on 0.22.1.
+
+- **The part numbers of a card laid in rows stand on the frame.** They stood beside their bar, 2 mm above the plate with nothing under them. Each now has a flat plate under it that reaches the bar. A gate starts at a bar and never at a number. One could, so a part was joined to the number of the row above.
+- **A row too wide for the card reads from the top.** It wrapped onto lines that ran from the bottom up, so eight parts read 7 8, 4 5 6, 1 2 3.
+- **Every part gets a gate.** A small part with a joint at its middle could end up with none, because every edge was near the joint. It is now held at the edge farthest from its joints. A gate also passed over a part thinner than about 1 mm, and its neck now sits inside the part's thickness.
+- **`round_trip` and `best_card` say `ok` only for a card that is one body.** A part that no gate holds comes back whole, so such a card passed.
+- **`weak` counts gates, not runner ends.** A nested part with one gate is named there and in `notes`. So is a part in rows that has none.
+- **A wide part keeps `BAR_CLEAR` from both rails.** One nearly as wide as the frame's inside ended 0.1 mm from the right rail, or in it. The frame now grows to fit it.
+- **A small card that lies flat is accepted.** `best_card` refused any card with a first layer under 2000 mm2, and the frame of a small kit is smaller than that. The limit is now 80% of the card's own frame, and never more than `FIRST_LAYER_MIN` (2000 mm2). The result carries it as `first_layer_min_mm2`.
+- **`to_card` follows a part turned by `orient=True` with `seat=False`.** The gates keep clear of its joints there too.
+- **A part with a hole in its mesh gives a failed report that names it.** `best_card` raised an error from the boolean instead.
+- `seated` keeps the deepest cut that leaves a part whole, and its log tells that cut. It gave back the uncut part when a deeper cut split it, and logged a depth that was never cut.
+- `bed` takes a third number, the height, and `fits_bed` then checks it. `build` no longer adds its notes to the list the source returned.
+
 ## 0.22.1
 
 - **Fix: `slicecheck` no longer reads the start code's purge line as part of the card.** Several printers draw a purge line at the plate's edge before the first layer. It was filed as a layer at height 0, so the card's whole first layer read as printed in the air and a good card failed `check`. Lines laid before the first layer change are now left out.

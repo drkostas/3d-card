@@ -10,8 +10,9 @@ everything into one solid. A round trip then cuts every gate and checks that eac
 clean.
 
 The frame is flat and the parts are not, so the card is as tall as its tallest part. That height
-is checked against the build volume. Every gate sits at the bottom, in the frame's own plane. A
-gate higher up would print in mid-air, and a gate on a post would break the joint.
+is checked when the bed has one (`bed=(width, depth, height)`). Every gate sits at the bottom, in
+the frame's own plane. A gate higher up would print in mid-air, and a gate on a post would break
+the joint.
 
 Main entry points:
     build       build the card from a source of parts and joints
@@ -358,7 +359,17 @@ def _gates_for(part, frame_mesh, want=2, seed=11, keep_out=(), seen=None):
         picked = _choose(part, pts, close, dist, order, want, keep_out, fussy)
         if len(picked) >= want:
             break
-    return _gates_from(picked, frame_mesh)
+    return _gates_from(picked or _far_from_joints(pts, keep_out), frame_mesh, part)
+
+
+def _far_from_joints(pts, keep_out):
+    """The low point farthest from every joint, for a part with no point outside the keep-outs (a
+    small wheel round its axle). A gate near a joint can be trimmed, a part with no gate falls off."""
+    low = pts[pts[:, 2] <= GATE_H * 1.6]
+    if not len(low) or not keep_out:
+        return []
+    off = np.min([np.linalg.norm(low - k, axis=1) - r for k, r in keep_out], axis=0)
+    return [np.asarray(low[int(np.argmax(off))], float)]
 
 
 def _choose(part, pts, close, dist, order, want, keep_out, fussy):
@@ -400,11 +411,13 @@ def _choose(part, pts, close, dist, order, want, keep_out, fussy):
     return picked
 
 
-def _gate_solid(p0, p1):
+def _gate_solid(p0, p1, top=None):
     """A gate from `p0` (inside the frame) to `p1` (`GATE_BITE` inside the part): a `GATE` square bar
     from the frame that ends in a `NECK_W` by `NECK_H` neck for the last `NECK_L` before the part and
     on into it. The neck is laid flat (its height along Z) and starts on a layer line, so it prints as
-    whole layers."""
+    whole layers.
+    `top` is the part's height, so that the neck of a gate on a thin part sits inside it.
+    """
     from .simulator import LAYER
     p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
     d = p1 - p0
@@ -424,7 +437,10 @@ def _gate_solid(p0, p1):
     M[:3, 3] = p0 + u * (start + (L - start) / 2.0)
     neck = trimesh.creation.box(extents=[NECK_W, NECK_H, L - start], transform=M)
     lo = float(neck.bounds[0][2])
-    neck.apply_translation([0.0, 0.0, max(round(lo / LAYER) * LAYER, 0.0) - lo])
+    z = round(lo / LAYER) * LAYER
+    if top is not None:
+        z = min(z, np.floor(top / LAYER + 1e-6) * LAYER - NECK_H)     # the whole neck inside a thin part
+    neck.apply_translation([0.0, 0.0, max(z, 0.0) - lo])
     try:
         g = trimesh.boolean.union([bar, neck])
         if g.is_volume:
@@ -434,7 +450,7 @@ def _gate_solid(p0, p1):
     return trimesh.util.concatenate([bar, neck])
 
 
-def _gates_from(picked, frame_mesh):
+def _gates_from(picked, frame_mesh, part=None):
     """Build the gate solids for the chosen points."""
     out = []
     for a in picked:
@@ -447,7 +463,8 @@ def _gates_from(picked, frame_mesh):
         u = d / L
         p0 = b - u * GATE_ROOT
         p1 = a + u * GATE_BITE
-        g = _gate_solid(p0, p1)
+        top = None if part is None else float(part.bounds[1][2])
+        g = _gate_solid(p0, p1, top)
         # A gate must not reach below the plate. It is aimed at the closest point on the part, and
         # a part resting on the plate touches z=0 there, so the gate would be a bar centred on
         # z=0 with half of it below the plate. The slicer then lowers the whole card until that
@@ -472,7 +489,7 @@ def _gates_from(picked, frame_mesh):
             p1 = np.array([p1[0], p1[1], max(float(p1[2]), floor)])
             if float(np.linalg.norm(p1 - p0)) < 1e-6:
                 continue
-            g = _gate_solid(p0, p1)
+            g = _gate_solid(p0, p1, top)
         # A gate that is only a hair below the plate is lifted, not re-aimed. Re-aiming would move
         # it off the two things it joins, while a lift of a few microns cannot detach anything and
         # keeps the card off the trim path.
@@ -526,13 +543,15 @@ def oriented(parts, made, verbose=False):
                      - starved * 1.2
                      + min(rep["bed_area"], 300.0) / 300.0 * 0.35)
             if best is None or score > best[0]:
-                best = (score, rep, pegs, q)
+                M = np.eye(4) if rot is None else np.array(rot, float)
+                M = trimesh.transformations.translation_matrix([0, 0, -float(trimesh.transform_points(m.vertices, M)[:, 2].min())]) @ M
+                best = (score, rep, pegs, q, M)
         if best is None:
             out[n] = m
             continue
-        _score, rep, pegs, turned = best
+        _score, rep, pegs, turned, M = best
         out[n] = turned
-        log.append({"part": n, "support_frac": round(rep["support_frac"], 3),
+        log.append({"part": n, "matrix": M.tolist(), "support_frac": round(rep["support_frac"], 3),
                     "bed_mm2": round(rep["bed_area"], 1), "post_off_plate_deg": round(pegs, 1)})
     if verbose:
         for r in sorted(log, key=lambda r: -r["support_frac"]):
@@ -547,6 +566,7 @@ SOLE = 0.9               # how much is shaved off a part's underside to make it 
 # mm2 of line contact. 0.2 mm is one layer at this layer height, which is the smallest useful cut.
 SOLE_STEPS = (0.0, 0.2, 0.3, 0.6, 0.9, 1.2, 1.5)
 SOLE_CLEAR = 0.4         # and how far the cut must stay clear of any post or socket
+FIRST_LAYER_MIN = 2000.0  # mm2 the whole card lays down first, or 80% of its frame when that is less
 MIN_BED = 30.0           # the smallest first layer a part is allowed to print on
 REST_FACES = 60          # how many resting directions to try, biggest hull face first
 # The faces a part may rest on, by part name, for the cases a score cannot judge. A wheel stood on
@@ -564,15 +584,20 @@ def bed_area(mesh, layer=0.20):
     comes loose in the first few layers and the nozzle drags it, turning the plate into a tangle.
     Only parts with a real footprint stay on the plate.
     """
+    return float(sum(abs(p.area) for p in _first_layer(mesh, layer)))
+
+
+def _first_layer(mesh, layer=0.20):
+    """The outlines the first layer draws, holes kept, in the mesh's own x and y."""
     z = float(mesh.bounds[0][2]) + layer / 2.0
     try:
         sec = mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
         if sec is None:
-            return 0.0
-        flat, _ = sec.to_2D()
-        return float(sum(abs(p.area) for p in flat.polygons_full))
+            return []
+        flat, _ = sec.to_2D(trimesh.transformations.translation_matrix([0, 0, -z]))
+        return list(flat.polygons_full)
     except Exception:
-        return 0.0
+        return []
 
 
 def rest_orientations(mesh, n=REST_FACES):
@@ -730,19 +755,17 @@ def seated(parts, made, verbose=False, twins=None):
             # the part back on the plate moves it another d. Leaving that out puts every soled
             # part d millimetres off when it is mapped back to check its joints.
             s, d, a, drop2 = q, 0.0, bed_area(q), 0.0
-            for d in SOLE_STEPS:
-                if d > headroom:
+            for step in SOLE_STEPS:
+                if step > headroom:
                     break
-                s, drop2 = q, 0.0
-                if d > 0:
+                if step > 0:
                     # A rejected cut must not be left in `s`. `continue` skips the rest of the
                     # body but does not undo an assignment above it, so the last rejected slice
                     # would be what the loop exits holding.
-                    cut = q.slice_plane(plane_origin=[0, 0, d], plane_normal=[0, 0, 1], cap=True)
+                    cut = q.slice_plane(plane_origin=[0, 0, step], plane_normal=[0, 0, 1], cap=True)
                     if (cut is None or not len(cut.faces) or not cut.is_watertight
                             or len(cut.split(only_watertight=False)) > 1 or not cut.is_volume):
-                        s, drop2 = q, 0.0          # keep the last sound shape, not the failed cut
-                        continue
+                        continue                   # `s`, `d` and `a` still describe the last sound cut
                     # A sole deep enough to split the part into several bodies is a cut, not a
                     # sole. A part that is not a single volume fails the whole card union, which
                     # then falls back to a plain concatenation and leaves loose pieces. No repair
@@ -750,6 +773,7 @@ def seated(parts, made, verbose=False, twins=None):
                     s = cut.copy()
                     drop2 = float(s.bounds[0][2])
                     s.apply_translation([0, 0, -drop2])
+                    d = step
                 a = bed_area(s)
                 if a >= MIN_BED:
                     break
@@ -1054,7 +1078,8 @@ def lay_out_anatomical(parts, inner_w=200.0, rows=None, down=None, across=None, 
     # usable width equals `need` exactly, and the last part on the widest row can fail
     # `wide + w > usable` on floating point alone. That throws it onto a line of its own and costs
     # a whole runner lane plus its height.
-    inner_w = min(inner_w, max(need + 2 * clear + 0.5, 60.0))
+    widest = max(float(p.bounds[1][0] - p.bounds[0][0]) for p in placed.values()) + GAP + 2 * clear
+    inner_w = max(min(inner_w, max(need + 2 * clear + 0.5, 60.0)), widest)
 
     y = frame_w + GAP / 2 + lane
     at, bar_ys = {}, []
@@ -1076,7 +1101,7 @@ def lay_out_anatomical(parts, inner_w=200.0, rows=None, down=None, across=None, 
             wide += w
         if line:
             lines.append(line)
-        for line in lines:
+        for line in reversed(lines):       # rows are placed bottom first, and so are a row's own lines
             widths = [float(placed[n].bounds[1][0] - placed[n].bounds[0][0]) + GAP for n in line]
             tall = max(float(placed[n].bounds[1][1] - placed[n].bounds[0][1]) for n in line)
             # centred, so it reads straight, and never nearer the rail than a part may sit
@@ -1983,7 +2008,7 @@ def _gates_at(part, frame_mesh, aims, keep_out=()):
                 continue
             picked.append(a)
             break
-    return _gates_from(picked, frame_mesh)
+    return _gates_from(picked or _far_from_joints(pts, keep_out), frame_mesh, part)
 
 
 def cross_bars(placed, h_centres, W, H, pitch=BAR_PITCH):
@@ -2057,6 +2082,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
     if source is None:
         raise ValueError("build() needs source=: a callable returning (parts, made, notes)")
     parts, made, notes = source()
+    notes = list(notes)      # the caller's own list stays as it is
     if with_base:
         # The base is part of the kit when the model cannot stand without it.
         base, spec = base_for(parts) if base_for else (None, None)
@@ -2179,7 +2205,6 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         numbers = reading_numbers(shapes, rows)
         holds, weak, tags, crowded = {}, [], {}, []
     if nest:
-        from shapely.ops import unary_union
         flat = unary_union([net] + [q for q, _s in tags.values()])
         polys = flat.geoms if flat.geom_type == "MultiPolygon" else [flat]
         frame = [trimesh.creation.extrude_polygon(q, FRAME_T) for q in polys if q.area > 1e-3]
@@ -2231,6 +2256,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
 
     # On a bar frame the number is stamped on the bar under its part. A nested card carries its own
     # number tags (`number_tags`).
+    marks = []
     for n, i in ({} if nest else numbers).items():
         # With a branching runner there may be no bars to be nearest to. This is only used to
         # place the number (`_gates_for` aims at the frame mesh by geometry), so it is optional.
@@ -2244,7 +2270,12 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         stamp = number_stamp(str(i), [(xlo + xhi) / 2, bar - 1.5 - MARK_H, FRAME_T - MARK_SINK],
                              depth=MARK_DEPTH + MARK_SINK)
         if stamp is not None:
-            frame.append(stamp)
+            marks.append(stamp)
+            if bars:
+                # The number hangs over the bar's edge, so it gets a plate of its own to stand on,
+                # which reaches the bar. No margin toward the row below, which is only 0.8 mm away.
+                x0, y0, x1, _y1 = _tag_box(stamp)
+                marks.append(trimesh.creation.box(bounds=[[x0, y0 + 0.8, 0.0], [x1, bar, FRAME_T]]))
 
     # A dense pack is gated from a branching runner. There is no full-width band left for a bar,
     # so the runner branches in between the parts, as an injection-moulded sprue does. A branch
@@ -2256,8 +2287,12 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         if unreached:
             notes.append(f"runner could not reach: {', '.join(unreached)}")
 
+    # A gate aims at the bars and never at a number. A number's plate stands closer to the row below
+    # than its bar does, and a gate drawn to it crosses the part's corner at its full thickness.
+    bars_mesh = trimesh.util.concatenate(frame)
+    frame = frame + marks
     frame_mesh = trimesh.util.concatenate(frame)
-    seat_m = {r["part"]: np.asarray(r["matrix"], float) for r in seat_log}
+    seat_m = {r["part"]: np.asarray(r["matrix"], float) for r in seat_log + orient_log}
     gates, gate_solids, gate_axes = [], [], []
     try:
         _scene = trimesh.util.concatenate([m for m in assembled.values()])
@@ -2288,14 +2323,20 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
             nh = np.asarray(nn, float) @ _home[:3, :3].T
             nh = nh / np.maximum(np.linalg.norm(nh, axis=1, keepdims=True), 1e-9)
             return visibility(_scene, ph, nh)
-        made_gates = (_gates_at(placed[n], frame_mesh, holds.get(n, []), keep_out=keep_out) if nest
-                      else _gates_for(placed[n], frame_mesh, keep_out=keep_out,
+        made_gates = (_gates_at(placed[n], bars_mesh, holds.get(n, []), keep_out=keep_out) if nest
+                      else _gates_for(placed[n], bars_mesh, keep_out=keep_out,
                                       seen=_seen if _scene is not None else None))
         for g, span, ends in made_gates:
             gate_solids.append(g)
             gate_axes.append(ends)
             gates.append((n,) + span)
 
+    got_gates = {n: sum(1 for g in gates if g[0] == n) for n in shapes}
+    for n in shapes:
+        if got_gates[n] < (2 if nest else 1):
+            if n not in weak:
+                weak.append(n)
+            notes.append(f"{n} is held by {got_gates[n]} gate(s)")
     # "Not all meshes are volumes!" does not say which mesh. If the union fails, the report names
     # every input that is not a volume, or says that all inputs are volumes.
     named = ([(n, m) for n, m in placed.items()]
@@ -2331,7 +2372,11 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
     # How much of the card touches the plate on layer one. A card that rests only on gate nubs
     # (a few mm2 out of a card hundreds of millimetres across) prints in the air.
     first_layer = bed_area(card)
-    if first_layer < 2000.0:
+    # The frame lies flat on the plate whatever its size, so a card that sits right lays down at
+    # least about its frame. A small card's frame is under 2000 mm2.
+    flat_frame = unary_union([q for p in frame if float(p.bounds[0][2]) < 1e-6 for q in _first_layer(p)]).area
+    first_layer_min = min(FIRST_LAYER_MIN, 0.8 * float(flat_frame))
+    if first_layer < first_layer_min:
         notes.append(f"FIRST LAYER IS ONLY {first_layer:.0f} mm2, the card is not sitting on the "
                      f"plate and will print in the air")
     tall = float(card.bounds[1][2] - card.bounds[0][2])
@@ -2348,13 +2393,13 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
         notes.append(f"the card came back {W:.1f} x {H:.1f} mm where the layout planned "
                      f"{planned[0]:.1f} x {planned[1]:.1f}, something reaches past the frame")
     bed = sprue.BED if bed is None else bed
-    fits = W <= bed[0] and H <= bed[1]
+    fits = W <= bed[0] and H <= bed[1] and (len(bed) < 3 or tall <= bed[2])
     bodies = len(card.split(only_watertight=False))
     if verbose:
         print(f"  {len(placed)} parts on a card {W:.1f} x {H:.1f} x {tall:.1f} mm, "
               f"{len(gates)} gates, {bodies} body(ies)")
         print(f"  first layer on the plate: {first_layer:.0f} mm2")
-        print(f"  fits the bed {bed[0]} x {bed[1]}: {fits}")
+        print(f"  fits the bed {' x '.join(str(b) for b in bed)}: {fits}")
         print(f"  mass {card.volume * S.PLA_DENSITY / 1e6:.1f} g")
         for x in notes:
             print(f"  ! {x}")
@@ -2363,7 +2408,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
             "tags": {n: [round(v, 3) for v in _tag_box(s)] for n, (_q, s) in tags.items()},
             "crowded_tags": crowded,
             "size": (W, H, tall), "fits_bed": bool(fits), "bodies": bodies,
-            "first_layer_mm2": float(first_layer),
+            "first_layer_mm2": float(first_layer), "first_layer_min_mm2": first_layer_min,
             "notes": notes, "joints": made, "orient": orient_log, "seat": seat_log,
             # a nested card's hold points per part, and the parts held from fewer than two sides
             "holds": holds, "weak": weak, "reads": reads if nest else {},
@@ -2513,7 +2558,19 @@ def round_trip(got, verbose=True):
     report then says a part never came off the card. Matching is an assignment problem (n pieces,
     n parts, one pairing that minimises the total mismatch), and solving it as one is both correct
     and cheap.
+
+    `ok` needs every part back, in shape, from a card that is one body: a part no gate holds also
+    comes back whole. A card that is not a solid cannot be cut, so it fails, and `missing` names the
+    parts that are not solids themselves (all of them when every part is one).
     """
+    if not got["card"].is_volume:
+        holed = [n for n, m in got["parts"].items() if not m.is_volume]
+        rep = {"recovered": 0, "matched": 0, "missing": holed or list(got["parts"]), "wrong": [], "ok": False}
+        if verbose:
+            print(f"  the card is not a solid, so no gate can be cut"
+                  f"{', not a solid: ' + ', '.join(holed) if holed else ''}")
+            print("  ROUND TRIP DOES NOT HOLD")
+        return rep
     pieces = snip(got["card"], got["gate_solids"], got.get("gate_axes"),
                   parts=got.get("parts"), owners=[g[0] for g in got.get("gates", [])])
     want = {n: (float(m.volume), m.bounds[1] - m.bounds[0]) for n, m in got["parts"].items()}
@@ -2556,7 +2613,7 @@ def round_trip(got, verbose=True):
             wrong.append((n, round(v, 1), round(float(np.max(np.abs(e - we))), 2)))
     missing = [n for n in names if n not in taken]
     rep = {"recovered": len(loose), "matched": len(matched), "missing": missing,
-           "wrong": wrong, "ok": not missing and not wrong}
+           "wrong": wrong, "ok": not missing and not wrong and got.get("bodies", 1) == 1}
     if verbose:
         print(f"  snipped {len(got['gate_solids'])} gates -> {len(loose)} parts came off")
         print(f"  matched {len(matched)}/{len(want)}"
@@ -2590,7 +2647,7 @@ def best_card(verbose=True, **kw):
         # before snipping and come apart into all its parts after.
         # It also has to sit on the plate. A card can pass the round trip and be one body and
         # still fail to print if layer one puts down almost nothing.
-        ok = rep["ok"] and got["bodies"] == 1 and got["first_layer_mm2"] >= 2000.0
+        ok = rep["ok"] and got["bodies"] == 1 and got["first_layer_mm2"] >= got["first_layer_min_mm2"]
         tried.append((orient, got, rep))
         if ok:
             if verbose:

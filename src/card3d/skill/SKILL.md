@@ -121,9 +121,9 @@ got, report = tosprue.best_card(
 got["card"].export("card.stl")
 ```
 
-A nested card (`nest=True`, with `nest_width` for the inside width and `plate` for a name) fits the parts by their real outlines instead of rows, and holds every part with thin straight runners from two to four sides, one gate at each runner end. A part held at one point can pivot on its gate and snap it in handling, so `weak` must be empty: a part the runners cannot reach from two sides gets more room and the nest is laid again. Each part's number tag sits on a runner at least `NEST_TAG_OWN` (2 mm) nearer its own part than any other, and at least `NEST_TAG_APART` (3 mm) from any other tag, since a 5 beside a 2 reads as 52. When no place on a runner passes, the tag stands in the open beside its part on a stub at most `NEST_TAG_STUB` (8 mm) long. A part whose tag still finds no place also gets more room, and of the up to `NEST_TRIES` nests the best is kept, because more room round one part reshuffles the whole nest and can crowd another. Parts of one shape (`same_shape`: the same volume, area and principal moments, so four wheels made from one mesh) get the room together, since room given to one wheel only hands its crowded place to the next identical wheel. A crowded tag can still be left after the last try, and then the build names it in `notes` and in `crowded_tags`, the parts whose tag breaks the rule or that have no tag. A card is only right when `crowded_tags` and `weak` are both empty. Check `off_reading` too: a part named in `upright` that lost its reading turn in a reshuffle is named there, and a mirrored pair read as a pair only when both keep it. `build` returns the tags as `tags` ({name: [x0, y0, x1, y1]}), and `tag_clearance` measures them. Measured on moulded frames, the parts take 26 to 34 percent of the frame. A nest of rounded parts reaches about 30, rows over bars about 11.
+A nested card (`nest=True`, with `nest_width` for the inside width and `plate` for a name) fits the parts by their real outlines instead of rows, and holds every part with thin straight runners from two to four sides, one gate at each runner end. A part held at one point can pivot on its gate and snap it in handling, so `weak` must be empty (it names every part with fewer than two gates): a part the runners cannot reach from two sides gets more room and the nest is laid again. Each part's number tag sits on a runner at least `NEST_TAG_OWN` (2 mm) nearer its own part than any other, and at least `NEST_TAG_APART` (3 mm) from any other tag, since a 5 beside a 2 reads as 52. When no place on a runner passes, the tag stands in the open beside its part on a stub at most `NEST_TAG_STUB` (8 mm) long. A part whose tag still finds no place also gets more room, and of the up to `NEST_TRIES` nests the best is kept, because more room round one part reshuffles the whole nest and can crowd another. Parts of one shape (`same_shape`: the same volume, area and principal moments, so four wheels made from one mesh) get the room together, since room given to one wheel only hands its crowded place to the next identical wheel. A crowded tag can still be left after the last try, and then the build names it in `notes` and in `crowded_tags`, the parts whose tag breaks the rule or that have no tag. A card is only right when `crowded_tags` and `weak` are both empty. Check `off_reading` too: a part named in `upright` that lost its reading turn in a reshuffle is named there, and a mirrored pair read as a pair only when both keep it. `build` returns the tags as `tags` ({name: [x0, y0, x1, y1]}), and `tag_clearance` measures them. Measured on moulded frames, the parts take 26 to 34 percent of the frame. A nest of rounded parts reaches about 30, rows over bars about 11.
 
-`best_card` builds, runs the round trip, and accepts a card only when the round trip holds, the card is one body, and its first layer is at least 2000 mm2. A card whose parts were never attached passes a round trip, so the body count is part of the test. To also try the dense MaxRects layout with a routed runner, pass `anatomical=False`, otherwise both of its attempts use the reading-order layout. `export(out="card", name="card.stl", **kw)` builds once and writes the file.
+`best_card` builds, runs the round trip, and accepts a card only when the round trip holds, the card is one body, and its first layer is at least `first_layer_min_mm2` (80% of the card's own frame, at most 2000 mm2). A part no gate holds comes back whole, so `round_trip` says `ok` only for a card that is one body. To also try the dense MaxRects layout with a routed runner, pass `anatomical=False`, otherwise both of its attempts use the reading-order layout. `export(out="card", name="card.stl", **kw)` builds once and writes the file.
 
 What `build` does, and the numbers behind it.
 
@@ -151,7 +151,7 @@ With `verbose=True` (the default for `build` and `export`), read every line. `be
 
 - More than one body means something is loose before any cut. Find what with `tosprue.why_stuck(got)` and the notes.
 - The first layer is the card's grip on the plate. Thousands of mm2 is normal. A card resting on a gate nub had 9.5 mm2.
-- The bed check is against the built card. Pass `bed=(width, depth)` or set `card3d.sprue.BED`.
+- The bed check is against the built card. Pass `bed=(width, depth)`, or `bed=(width, depth, height)`, or set `card3d.sprue.BED`.
 
 The notes, prefixed with `!`, and what to do about each.
 
@@ -213,7 +213,7 @@ The general pattern behind most of these was a correct idea with no room in it (
 
 ## Step 7. Layout size and the bed
 
-- The card is as tall as its tallest part, and the slicer height check is against that.
+- The card is as tall as its tallest part. Pass `bed=(width, depth, height)` and `fits_bed` checks the height too.
 - Margins must not be counted twice. When both the packer and the layout added a full gap, a card was 84 percent empty (412 cm2 of bed for 67 cm2 of parts). The layout margin is now `GAP` 2.0 mm on top of `sprue.GAP` 7.0 mm only in the dense layout.
 - Do not turn each part to its narrowest angle to save width. A narrower part is a taller one, the rows grow, and one card went from 235.6 mm to 265.4 mm long (off a 256 mm bed) with no gain in width. Use `down` and `across` instead.
 - If the reading-order card does not fit, wrap a row by listing fewer parts in it, or try `anatomical=False` for the dense layout.
@@ -261,7 +261,7 @@ The general pattern behind most of these was a correct idea with no room in it (
 
 ## Before you call a card done
 
-- `got["bodies"] == 1`, `report["ok"]`, `got["first_layer_mm2"] >= 2000`, `got["fits_bed"]`, and no `!` note left unexplained.
+- `got["bodies"] == 1`, `report["ok"]`, `got["first_layer_mm2"] >= got["first_layer_min_mm2"]`, `got["fits_bed"]`, and no `!` note left unexplained.
 - Every part in the seating log has a real first layer and its posts near the plate.
 - Every joint passed `insertion_sweep`, and the clearances come from coupons printed on this printer.
 - The four views (as printed, card, recovered parts, assembled) were rebuilt from the current code and looked at, from several sides, after the last change.
