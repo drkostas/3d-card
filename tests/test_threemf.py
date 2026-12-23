@@ -80,6 +80,8 @@ def test_a_modifier_and_an_enforcer_are_written_with_their_kind_and_settings(tmp
     zone_xml = s[s.index('value="solid zone"') - 200:s.index('value="solid zone"') + 300]
     assert 'key="sparse_infill_density" value="100%"' in zone_xml
     assert s.count('key="sparse_infill_density"') == 1
+    # a filament on a modifier would replace the filament of every part it reaches into
+    assert s[:s.index("<part ")].count('key="extruder"') == 1 and s.count('key="extruder"') == 2
 
 
 def test_only_printed_parts_decide_where_the_object_sits(tmp_path):
