@@ -37,6 +37,7 @@ import numpy as np
 import shapely
 import trimesh
 from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 #: a first layer whose widest solid spot is under this is a strip, not a foot
 FOOT_MIN_W = 3.0
@@ -179,7 +180,6 @@ def _extrude(poly, h):
 
 def _shadow(meshes, heights):
     """The union of the meshes' cross-sections at the absolute `heights`."""
-    from shapely.ops import unary_union
     out = []
     for m in meshes:
         for z in heights:
@@ -208,7 +208,6 @@ def sheet(meshes, parts=None, margin: float = SHEET_MARGIN, gap_xy: float = SHEE
       parts' sides start one layer clear of it and are not welded to it.
     - `info` has the sheet's area, the area left out and the volume taken from each mesh.
     """
-    from shapely.ops import unary_union
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     lift = lambda m: m.copy().apply_translation([0.0, 0.0, -z0])
     rel = [lift(m) for m in meshes]
@@ -322,7 +321,7 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
     narrowest width (`too_slender` in the info), which sways under the nozzle, and one that is not a
     closed solid.
     """
-    from shapely.ops import polylabel, unary_union
+    from shapely.ops import polylabel
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     rel = [m.copy().apply_translation([0.0, 0.0, -z0]) for m in meshes]
     out, info = [], []

@@ -97,10 +97,14 @@ def as_solid(mesh, name):
     import manifold3d
     m = mesh.copy()
     m.merge_vertices()
-    got = manifold3d.Manifold(manifold3d.Mesh(np.asarray(m.vertices, np.float32), np.asarray(m.faces, np.uint32)))
-    if got.status() != manifold3d.Error.NoError:
-        raise ValueError(f"{name} is not a closed solid ({got.status().name}), so what it shares with "
-                         "another body cannot be read. Repair the mesh first")
+    try:
+        got = manifold3d.Manifold(manifold3d.Mesh(np.asarray(m.vertices, np.float32), np.asarray(m.faces, np.uint32)))
+        why = None if got.status() == manifold3d.Error.NoError else got.status().name
+    except getattr(manifold3d, "ManifoldError", ()) as e:      # newer releases raise where older ones gave a status
+        why = str(e)
+    if why:
+        raise ValueError(f"{name} is not a closed solid ({why}), so what it shares with another body "
+                         "cannot be read. Repair the mesh first")
     return m
 
 

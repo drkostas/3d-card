@@ -162,4 +162,4 @@ def test_best_orientation_keeps_to_the_least_first_layer_asked_for():
 
 def test_a_hollow_part_comes_back_whole_from_the_flat_round_trip():
     hollow = trimesh.boolean.difference([trimesh.creation.box((24, 24, 24)), trimesh.creation.box((16, 16, 16))])
-    assert len(roundtrip.snip(hollow, [(100.0, 0.0, 2.0)], 24.0)) == 1
+    assert len(roundtrip.snip(hollow, [("hollow", 100.0, 0.0, 2.0)], 24.0)) == 1
