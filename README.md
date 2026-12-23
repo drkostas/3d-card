@@ -72,7 +72,7 @@ Most printed kit cards fit the parts close together inside a thin frame, with th
 
 ```python
 got, report = tosprue.best_card(source=source, nest=True, nest_width=100.0, plate="ROBOT")
-print(got["holds"], got["weak"])      # the hold points per part, and any part held from one side only
+print(got["holds"], got["weak"])      # the hold points per part, and any part with fewer than two gates
 ```
 
 ### Joints
