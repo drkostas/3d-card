@@ -22,7 +22,8 @@ def _gcode(rect, settings, layers=3, brim=True):
         g += ["; CHANGE_LAYER", f"; Z_HEIGHT: {0.2 * (i + 1):.1f}"]
         if i == 0:
             if brim:
-                g += _square(x0 - 3, y0 - 3, x1 + 3, y1 + 3, "Brim")
+                for k in (0.3, 3):                          # a brim starts at the outline and runs out
+                    g += _square(x0 - k, y0 - k, x1 + k, y1 + k, "Brim")
             g += _square(x0 + 0.2, y0 + 0.2, x1 - 0.2, y1 - 0.2, "Outer wall")
             g += _square(x0 + 0.6, y0 + 0.6, x1 - 0.6, y1 - 0.6, "Inner wall")
         else:
@@ -441,3 +442,79 @@ def test_cross_travel_leaves_a_move_beside_the_other_colours_wall_alone():
     over = SC.cross_travel(g(20.1))
     assert beside[1]["over_other_mm"] < 0.5, beside
     assert 15.0 < over[1]["over_other_mm"] < 17.0, over
+
+
+def _disc_then_a_crossing(arcs: bool):
+    """A white disc of radius 10 at (20, 20) in rings, drawn as full-circle arcs or as short straight
+    lines, then the second nozzle travelling straight across its middle."""
+    g = ["M83", "; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "; LINE_WIDTH: 0.42", "T0", "; FEATURE: Outer wall"]
+    for r in np.arange(0.4, 10.01, 0.4):
+        g.append(f"G0 X{20 + r:.3f} Y20.000")
+        if arcs:
+            g.append(f"G3 X{20 + r:.3f} Y20.000 I{-r:.3f} J0 E1.0")
+        else:
+            t = np.linspace(0, 2 * np.pi, max(24, int(2 * np.pi * r / 0.5)))[1:]
+            g += [f"G1 X{20 + r * np.cos(a):.3f} Y{20 + r * np.sin(a):.3f} E0.02" for a in t]
+    g += ["G0 X50 Y20", "T1", "G0 X50 Y20.1", "G0 X-5 Y20.1", "; FEATURE: Outer wall", "G1 X-7 Y20.1 E0.1"]
+    return "\n".join(g) + "\n"
+
+
+def test_cross_travel_reads_a_round_wall_drawn_as_an_arc():
+    chords = SC.cross_travel(_disc_then_a_crossing(arcs=False))[1]["over_other_mm"]
+    arcs = SC.cross_travel(_disc_then_a_crossing(arcs=True))[1]["over_other_mm"]
+    assert 19.0 < chords < 22.0 and abs(arcs - chords) < 0.5, (arcs, chords)
+
+
+def test_cross_travel_starts_the_move_after_an_arc_where_the_arc_ends():
+    g = "\n".join(["M83", "; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "T0", "; FEATURE: Outer wall", "G0 X60 Y60",
+                   "T1", "G0 X0 Y60", "G3 X60 Y60 I30 J0 E3", "G0 X70 Y60"]) + "\n"
+    assert SC.cross_travel(g)[1]["travel_mm"] == 70.0          # 60 to the arc's start and 10 after its end
+
+
+#: the purge line a printer's start code draws at the edge of the plate before the first layer
+PURGE = ["; FEATURE: Custom", "G1 X18.0 Y1.0 Z0.8 F18000", "G1 Z0.2", "G0 X240 E15 F4800", "G0 Y11 E0.7",
+         "G0 X239.5", "G0 Y1.5 E0.7", "G0 X18 E15 F4800"]
+
+
+def test_a_purge_line_before_the_first_layer_is_not_read_as_the_card():
+    block = _stack(*[_filled(100, 100, 130, 112)] * 4)
+    purged = block.replace("; CHANGE_LAYER", "\n".join(PURGE) + "\n; CHANGE_LAYER", 1)
+    assert SC.in_air(block)["total_mm2"] == 0.0
+    every = {}
+    SC.toolpath(purged, every)
+    assert min(every) > 0 and SC.in_air(purged)["total_mm2"] == 0.0 and not SC.overhangs(purged)
+
+
+def _two_pads(gap, second_has_a_brim, object_gap=0.0):
+    """Two 20 mm pads `gap` apart. The first has a 5 mm brim, the second only when asked."""
+    a, b = (100, 100, 120, 120), (120 + gap, 100, 140 + gap, 120)
+    g = ["; brim_width = 5", f"; brim_object_gap = {object_gap}", "M83", "; CHANGE_LAYER", "; Z_HEIGHT: 0.2"]
+    for (x0, y0, x1, y1), on in ((a, True), (b, second_has_a_brim)):
+        for k in np.arange(object_gap + 0.325, object_gap + 5.0, 0.45) if on else ():
+            g += _square(x0 - k, y0 - k, x1 + k, y1 + k, "Brim")
+    walls = [ln for x0, y0, x1, y1 in (a, b) for ln in _square(x0 + 0.2, y0 + 0.2, x1 - 0.2, y1 - 0.2, "Outer wall")]
+    g += walls + ["; CHANGE_LAYER", "; Z_HEIGHT: 0.4"] + walls
+    card = trimesh.util.concatenate([trimesh.creation.box(bounds=[[p[0], p[1], 0], [p[2], p[3], 0.4]]) for p in (a, b)])
+    return {"gcode": "\n".join(g) + "\n", "slice_info": "", "plate_png": None}, card
+
+
+def test_an_island_with_no_brim_does_not_pass_on_its_neighbours():
+    for object_gap in (0.0, 1.5):
+        apart = 8 + 2 * object_gap                      # the neighbour's brim ends 3 to 4.5 mm short
+        sliced, card = _two_pads(apart, True, object_gap)
+        assert SC.check(sliced, card, overrides={"brim_width": "5"})["ok"]
+        sliced, card = _two_pads(apart, False, object_gap)
+        rep = SC.check(sliced, card, overrides={"brim_width": "5"})
+        assert not rep["ok"] and sorted(i["brim"] for i in rep["islands"]) == [False, True]
+
+
+def test_coverage_finds_a_dropped_piece_that_is_the_tallest():
+    """A plate 2 mm tall with a fin thinner than a line up to 8 mm, which the slicer leaves out."""
+    def sliced(height):
+        layers = [_filled(0, 0, 20, 10)] * int(round(height / 0.2))
+        return {"gcode": _stack(*layers), "slice_info": "", "plate_png": None}
+    plate = trimesh.creation.box(bounds=[[0, 0, 0], [20, 10, 2]])
+    fin = trimesh.creation.box(bounds=[[5, 5, 1.9], [15, 5.25, 8]])
+    low = SC.coverage(trimesh.boolean.union([plate, fin]), sliced(2.0), (0.0, 0.0))
+    assert low and all(r["covered"] == 0.0 and r["z"] > 2.0 for r in low), low
+    assert SC.coverage(plate, sliced(2.0), (0.0, 0.0)) == []

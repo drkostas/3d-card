@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.22.1
+
+- **Fix: `slicecheck` no longer reads the start code's purge line as part of the card.** Several printers draw a purge line at the plate's edge before the first layer. It was filed as a layer at height 0, so the card's whole first layer read as printed in the air and a good card failed `check`. Lines laid before the first layer change are now left out.
+- **Fix: `slicecheck.cross_travel` reads arcs.** Slicers write round walls as arcs (G2 and G3), and those were skipped, so a nozzle crossing a round part in the other colour measured 0 mm, and the move after an arc was measured from where the arc began. A disc drawn as arcs now reads the same as one drawn as short lines. Expect higher numbers on cards with round parts, so a limit set from an older reading may need another look.
+- **Fix: an island with no brim no longer passes on its neighbour's.** `check` looked for a brim anywhere within the brim's full width of an island. It now looks within `BRIM_NEAR_MM` (1 mm) of the island's outline, plus the slice's `brim_object_gap`.
+- **Fix: `slicecheck.coverage` reads the card's full height.** It read only the heights the slicer printed, so a piece the slicer dropped was never reported when it was also the tallest.
+- **Fix: `threemf.write` gives a filament to printed parts only.** Every modifier was written with a filament of its own. A slicer lets a modifier's filament replace that of the parts inside it, so a zone that only asked for solid infill could recolour a detail it reached into. To have a modifier change the filament, put `{"extruder": "2"}` in its `settings`.
+
 ## 0.22.0
 
 - **`threemf.write` refuses parts of different filaments that fill the same space.** A slicer prints one colour where two parts overlap and says nothing, so an inlay whose room was filled again (by joining the whole part back onto the card after the cut, say) comes out the wrong colour. `threemf.overlaps(parts)` lists each pair of printed parts with different filaments sharing more than `OVERLAP_MM3` (0.05 mm3), and `write` refuses such a file, naming the pairs, unless `allow_overlap=True`. Parts that only touch, parts of one filament and modifiers are left alone. On a card with four filled inlays it named all four (22.1 mm3 each) in about 2 s, and passed the card once their rooms were cut.

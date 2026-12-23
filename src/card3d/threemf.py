@@ -22,7 +22,8 @@ white card, and black details inlaid flush in it as separate bodies.
   "modifier" (a shape that changes settings inside it, such as `{"sparse_infill_density": "100%"}`
   to print a region solid), "support_enforcer" or "support_blocker". `settings` are slicer settings
   for that part, written as its own metadata. Only parts of kind "part" are printed, and only they
-  decide where the object sits on the plate.
+  decide where the object sits on the plate and carry their filament slot. A modifier keeps the
+  filament of what is inside it, unless its `settings` name one (`{"extruder": "2"}`).
 """
 from __future__ import annotations
 
@@ -163,10 +164,12 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
     for i, p in enumerate(parts, start=1):
         kind, settings = _opts(p)
         extra = "".join(f'      <metadata key="{_esc(k)}" value="{_esc(v)}"/>\n' for k, v in settings.items())
+        # A filament on a modifier replaces the filament of every part inside it, so a zone that only
+        # asks for solid infill would recolour a detail it reaches into. Only printed parts carry one.
+        fil = f'      <metadata key="extruder" value="{int(p[1])}"/>\n' if kind == "part" else ""
         part_xml += (f'    <part id="{i}" subtype="{KINDS[kind]}">\n'
                      f'      <metadata key="name" value="{_esc(p[2])}"/>\n'
-                     f'      <metadata key="extruder" value="{int(p[1])}"/>\n'
-                     f'{extra}    </part>\n')
+                     f'{fil}{extra}    </part>\n')
     plate_map = ""
     if nozzles is not None:
         plate_map = ('    <metadata key="filament_map_mode" value="Manual"/>\n'

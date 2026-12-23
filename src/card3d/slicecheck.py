@@ -99,7 +99,8 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
 
     The prime tower of a slice in two or more colours is left out (`TOWER_FEATURES`): it is not part
     of the card, so it would pull `placed_as_sliced` off the card, and each colour change purges into
-    it, which would make a layer with a change read as the largest.
+    it, which would make a layer with a change read as the largest. What the start code prints before
+    the first layer change (a purge line) is left out for the same reason.
 
     Pass a dict as `features` too to have each segment's feature put in it, in the same order as
     `every`'s segments for that layer."""
@@ -135,7 +136,10 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
         # take back the retraction, and the one before the prime tower's feature tag still carries
         # the card's feature, so read as a line it was a dot of the card where the tower stands.
         laid = line[:2] in ("G2", "G3") or (nx, ny) != (x, y)
-        if e > 0 and e_rel and laid and feature not in TOWER_FEATURES:
+        # Lines laid before the first layer change are the printer's own start code. Several printers
+        # draw a purge line there, and filed as a layer at height 0 it stood under the card's first
+        # layer, which then read as printed in the air from end to end.
+        if layer and e > 0 and e_rel and laid and feature not in TOWER_FEATURES:
             cur += e
             # Round walls are arcs. The slicer fits arcs (G2 clockwise, G3 counter-clockwise, centre
             # at I, J from the start), and a full circle is one arc that ends where it starts: read as
@@ -154,6 +158,9 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
         layers.append((z, cur))
     return layers, segs
 
+
+#: how far from an island's outline its own brim may start, in mm, on top of the slice's `brim_object_gap`
+BRIM_NEAR_MM = 1.0
 
 #: features printed in the air on purpose, left out of `in_air`'s count (still read as support)
 BRIDGES = ("Bridge", "Internal Bridge")
@@ -582,7 +589,7 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
     `sliced` is `read_3mf`'s result and `card` the mesh as it lies on the plate in the G-code's
     frame (see `placed_as_sliced`). `overrides` is {setting: wanted value}, each checked in the
     G-code's settings block. `bed_type` is the plate's name as the slicer writes it. `brim_width`
-    (mm) is how far from an island its brim may run, by default the `brim_width` override or 5.
+    (mm) is the brim asked for, by default the `brim_width` override or 5, and 0 means none.
     Returns a report whose `ok` is true only when every check passed.
 
     `in_air` is always read (see `in_air`). With `air_max_mm2` the slice fails when its first layers
@@ -633,10 +640,13 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
         shift = [float((gx0 + gx1) / 2 - (cx0 + cx1) / 2), float((gy0 + gy1) / 2 - (cy0 + cy1) / 2)]
         mids = [Point((a + c) / 2, (b + d) / 2) for a, b, c, d, _f in body]
         brims = [LineString([(a, b), (c, d)]) for a, b, c, d, _f in brim if (a, b) != (c, d)]
+        # An island's own brim starts at its outline (a `brim_object_gap` away, when one is set). Looked
+        # for over the whole brim width, an island whose brim is missing passed on its neighbour's.
+        near = _number(s.get("brim_object_gap")) + BRIM_NEAR_MM
         for poly in sorted(islands, key=lambda p: -p.area):
             p = translate(poly, *shift)
             fed = sum(1 for m in mids if p.contains(m))
-            ring = p.exterior.buffer(brim_w + 1.0)
+            ring = p.exterior.buffer(near)
             ringed = any(ring.intersects(b) for b in brims) if brims else False
             out_islands.append({"area_mm2": round(float(poly.area), 1), "first_layer_moves": fed,
                                 "brim": bool(ringed)})
@@ -676,10 +686,20 @@ def check(sliced: dict, card, overrides=None, bed_type=None, brim_width=None,
             "cross_travel": cross}
 
 
+def _number(v, default: float = 0.0) -> float:
+    """A setting as a number, the first one when it is a list per extruder."""
+    try:
+        return float(str(v).split(",")[0].strip().strip('"'))
+    except ValueError:
+        return default
+
+
 def coverage(card, sliced, shift, line_w=0.42, step=5):
     """Every `step`-th layer, the card cut at that height and how much of each cut piece's walls (its
     outer two line widths, all of a thin piece) the sliced lines cover. A wall the slicer did not
-    print reads near 0. Returns the pieces under 60% covered, least covered first."""
+    print reads near 0. Heights the card has above the last printed layer are read too, so a piece
+    the slicer dropped is found when it is also the tallest. Returns the pieces under 60% covered,
+    least covered first."""
     from shapely.geometry import LineString
     from shapely.ops import unary_union
     from shapely.affinity import translate
@@ -688,6 +708,10 @@ def coverage(card, sliced, shift, line_w=0.42, step=5):
     z0 = float(card.bounds[0][2])
     low = []
     zs = sorted(every)
+    if len(zs) > 1:
+        pitch = float(np.median(np.diff(zs)))
+        while zs[-1] + pitch <= float(card.extents[2]) + 1e-6:
+            zs.append(round(zs[-1] + pitch, 3))
     for i, z in enumerate(zs):
         if i % step or z < 0.3:
             continue
@@ -699,9 +723,7 @@ def coverage(card, sliced, shift, line_w=0.42, step=5):
                                        normal=[0, 0, 1], check=False)
         except Exception:
             continue
-        lines = [LineString([(a, b), (c, d)]) for a, b, c, d in every[z] if (a, b) != (c, d)]
-        if not lines:
-            continue
+        lines = [LineString([(a, b), (c, d)]) for a, b, c, d in every.get(z, []) if (a, b) != (c, d)]
         printed = unary_union([ln.buffer(line_w / 2, cap_style=2) for ln in lines])
         for poly in planar.polygons_full:
             p = translate(poly, *shift)
@@ -773,7 +795,8 @@ def cross_travel(gcode: str, cell: float | None = None, width: float = 0.42) -> 
     of it passes over a line another filament printed on the same layer or the one below. Each
     printed line counts as a strip as wide as the G-code's own `; LINE_WIDTH:` says (`width` until
     the first one), so a move inside a detail that runs beside the other colour's wall is not read
-    as crossing it. The prime tower is left out. Returns {filament: {"travel_mm", "over_other_mm",
+    as crossing it. Round walls, which the slicer writes as arcs (G2 and G3), are read along the arc.
+    The prime tower is left out. Returns {filament: {"travel_mm", "over_other_mm",
     "worst_layers": [(z, mm), ...]}} with filaments counted from 0 as the G-code names them.
     `cell` is accepted for older callers and ignored: a grid read the same G-code as 3.4, 2.7 or
     1.8 m at cells of 1, 0.5 and 0.25 mm.
@@ -800,20 +823,27 @@ def cross_travel(gcode: str, cell: float | None = None, width: float = 0.42) -> 
         if m and int(m.group(1)) < 64:
             tool = int(m.group(1))
             continue
-        if not (line.startswith("G1 ") or line.startswith("G0 ")):
+        if line[:3] not in ("G0 ", "G1 ", "G2 ", "G3 "):
             continue
+        arc = line[:2] in ("G2", "G3")
         mx, my = re.search(r" X(-?[\d.]+)", line), re.search(r" Y(-?[\d.]+)", line)
-        if not (mx or my):
+        if not (mx or my or arc):
             continue
         X = float(mx.group(1)) if mx else x
         Y = float(my.group(1)) if my else y
         me = re.search(r" E(-?[\d.]+)", line)
+        pts = [(x, y), (X, Y)]
+        if arc:
+            mi, mj = re.search(r" I(-?[\d.]+)", line), re.search(r" J(-?[\d.]+)", line)
+            pts = _arc(x, y, X, Y, float(mi.group(1)) if mi else 0.0, float(mj.group(1)) if mj else 0.0,
+                       line.startswith("G2"))
+        steps = [(a, b, c, d) for (a, b), (c, d) in zip(pts[:-1], pts[1:])]
         if tool is not None:
             if me and float(me.group(1)) > 0:
                 if feat not in TOWER_FEATURES:
-                    lines.setdefault(z, {}).setdefault(tool, []).append((x, y, X, Y, w))
+                    lines.setdefault(z, {}).setdefault(tool, []).extend((*st, w) for st in steps)
             else:
-                moves.append((z, tool, x, y, X, Y))
+                moves.extend((z, tool, *st) for st in steps)
         x, y = X, Y
     printed: dict = {}
     for zz, by_tool in lines.items():
