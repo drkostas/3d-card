@@ -137,3 +137,16 @@ def test_a_region_leaves_a_neighbour_cut_at_the_edge_out():
     piece, _ = _every(_gcode(cut))
     assert not C.region_match(full, piece, BOX)["ok"]
     assert C.region_match(full, piece, BOX, region=shapely.Point(20, 20).buffer(3.6))["ok"]
+
+
+def test_column_refuses_a_mesh_with_a_hole_in_it_by_name():
+    a = trimesh.creation.box(bounds=[[0, 0, 0], [10, 10, 6]])
+    open_a = trimesh.Trimesh(a.vertices, np.delete(a.faces, 0, axis=0), process=False)
+    with pytest.raises(ValueError, match="head is not a closed solid"):
+        C.column({"head": open_a}, (2, 2, 6, 6))
+
+
+def test_column_cuts_a_mesh_whose_corners_were_never_merged():
+    a = trimesh.creation.box(bounds=[[0, 0, 0], [10, 10, 6]])
+    loose = trimesh.Trimesh(a.triangles.reshape(-1, 3), np.arange(36).reshape(-1, 3), process=False)
+    assert C.column({"head": loose}, (2, 2, 6, 6))["head"].volume == pytest.approx(96.0)

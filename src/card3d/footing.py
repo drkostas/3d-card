@@ -37,6 +37,7 @@ import numpy as np
 import shapely
 import trimesh
 from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 #: a first layer whose widest solid spot is under this is a strip, not a foot
 FOOT_MIN_W = 3.0
@@ -59,25 +60,59 @@ def _section(mesh, z):
 
 
 def _cut(mesh, z):
-    """The mesh's cross-section at the absolute height z, as one shapely geometry."""
+    """The mesh's cross-section at the absolute height z, as one shapely geometry.
+
+    An outline inside another is the wall of a hole or a second body standing inside the first, and
+    only the mesh tells which: its faces point away from the material. A place is solid when more
+    bodies than holes lie over it."""
     if not float(mesh.bounds[0][2]) < z < float(mesh.bounds[1][2]):
         return Polygon()
-    sec = mesh.section(plane_origin=[0, 0, z], plane_normal=[0, 0, 1])
-    if sec is None:
+    lines, faces = trimesh.intersections.mesh_plane(mesh, [0, 0, 1], [0, 0, z], return_faces=True)
+    if not len(lines):
         return Polygon()
-    polys = []
-    for loop in sec.discrete:
+    polys, edges = [], []
+    for loop in trimesh.load_path(lines).discrete:
         if len(loop) >= 3:
-            p = Polygon(np.asarray(loop)[:, :2]).buffer(0)
+            ring = np.asarray(loop)[:, :2]
+            p = Polygon(ring).buffer(0)
             if not p.is_empty:
                 polys.append(p)
+                k = int(np.argmax(np.linalg.norm(np.diff(ring, axis=0), axis=1)))
+                left = np.array([ring[k][1] - ring[k + 1][1], ring[k + 1][0] - ring[k][0]])
+                turn = np.sum(ring[:-1, 0] * ring[1:, 1] - ring[1:, 0] * ring[:-1, 1])
+                edges.append((ring[k] + ring[k + 1]) / 2.0)
+                edges.append(left if turn > 0 else -left)       # the way into the outline
     if not polys:
         return Polygon()
-    # an outline inside another is a hole: the symmetric difference sorts that out in any order
-    out = polys[0]
-    for p in polys[1:]:
-        out = out.symmetric_difference(p)
-    return out
+    if len(polys) == 1:
+        return polys[0]
+    order = sorted(range(len(polys)), key=lambda i: -polys[i].area)
+    at, inward = np.asarray(edges)[0::2][order], np.asarray(edges)[1::2][order]
+    polys = [polys[i] for i in order]
+    inside = [[] for _ in polys]
+    for i, j in shapely.STRtree(polys).query(polys, predicate="within").T.tolist():
+        if j < i:
+            inside[i].append(j)
+    if mesh.is_winding_consistent:
+        from scipy.spatial import cKDTree
+        near = cKDTree(lines[:, :, :2].mean(axis=1)).query(at)[1]
+        # from the corners, because a mesh can carry face normals from before it was turned over
+        t = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[faces[near]]]
+        out = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])[:, :2] * (-1.0 if mesh.volume < 0 else 1.0)
+        # an outline with nothing round it cannot be a hole, whichever way its faces point
+        solid = [not inside[i] or float(out[i] @ inward[i]) < 0 for i in range(len(polys))]
+    else:
+        solid = [len(js) % 2 == 0 for js in inside]             # the faces say nothing, so by turns
+    next_in = [[] for _ in polys]
+    for k, js in enumerate(inside):
+        for i in js:
+            if len(js) == len(inside[i]) + 1:
+                next_in[i].append(polys[k])
+    kept = []
+    for i, p in enumerate(polys):
+        if sum(1 if solid[j] else -1 for j in (*inside[i], i)) > 0:
+            kept.append(p.difference(unary_union(next_in[i])) if next_in[i] else p)
+    return unary_union(kept)
 
 
 def footing(mesh, layer: float = 0.2) -> dict:
@@ -172,7 +207,6 @@ def _extrude(poly, h):
 
 def _shadow(meshes, heights):
     """The union of the meshes' cross-sections at the absolute `heights`."""
-    from shapely.ops import unary_union
     out = []
     for m in meshes:
         for z in heights:
@@ -201,7 +235,6 @@ def sheet(meshes, parts=None, margin: float = SHEET_MARGIN, gap_xy: float = SHEE
       parts' sides start one layer clear of it and are not welded to it.
     - `info` has the sheet's area, the area left out and the volume taken from each mesh.
     """
-    from shapely.ops import unary_union
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     lift = lambda m: m.copy().apply_translation([0.0, 0.0, -z0])
     rel = [lift(m) for m in meshes]
@@ -315,10 +348,19 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
     narrowest width (`too_slender` in the info), which sways under the nozzle, and one that is not a
     closed solid.
     """
-    from shapely.ops import polylabel, unary_union
+    from shapely.ops import polylabel
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     rel = [m.copy().apply_translation([0.0, 0.0, -z0]) for m in meshes]
     out, info = [], []
+    cuts: dict = {}
+
+    def section(k):
+        """Every body's cross-section at height `k`, kept, since the undersides share their heights."""
+        k = round(float(k), 6)
+        if k not in cuts:
+            cuts[k] = unary_union([_cut(o, k) for o in rel])
+        return cuts[k]
+
     for idx, m in enumerate(rel):
         n, c = np.asarray(m.face_normals), np.asarray(m.triangles_center)
         sel = np.nonzero((n[:, 2] < -flat) & (c[:, 2] > above))[0]
@@ -350,8 +392,10 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
                                  "held_mm2": 0.0, "bridged": round(on, 2)})
                     continue
                 room = foot
-                for k in np.arange(layer / 2.0, top, layer * 2.0):
-                    below = unary_union([_cut(o, float(k)) for o in rel])
+                # Every layer is read. A plate one or two layers thick fits between two readings taken
+                # further apart, and the prop then went straight through it.
+                for k in np.arange(layer / 2.0, top, layer):
+                    below = section(k)
                     if not below.is_empty:
                         room = room.difference(below.buffer(gap_xy))
                     if room.is_empty:

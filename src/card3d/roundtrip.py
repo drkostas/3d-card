@@ -24,6 +24,8 @@ import pathlib
 import numpy as np
 import trimesh
 
+SLIVER_MM3 = 1.0          # a shell smaller than this is tessellation noise, not a part
+
 HERE = pathlib.Path(__file__).parent
 
 GATE_CUT = 2.2          # width of the cut, mm. The gate is 1.6 mm, plus a margin each side
@@ -41,6 +43,32 @@ BBOX_TOL = GATE_CUT / 2 + 0.3          # mm, on each in-plane dimension
 SMALL_MM2 = 150.0
 SMALL_AREA_TOL = 0.35
 DUST_MM2 = 2.0          # a recovered fragment below this area is left over from a gate cut, not a part
+
+
+def bodies_of(mesh) -> list:
+    """The separate bodies of `mesh`, each with the hollows sealed inside it.
+
+    `split` gives one shell for each surface, and the wall of a sealed hollow is a surface of its own,
+    inside out, so its volume is negative. Counted as bodies, one hollow part made two, and it could
+    never match the part it came from. Each such shell is joined to the smallest body round it. One
+    with no body round it stays on its own, so a part that is inside out still shows."""
+    shells = mesh.split(only_watertight=False)
+    hollows = [p for p in shells if p.volume <= -SLIVER_MM3]
+    if not hollows:
+        return list(shells)
+    solid = [p for p in shells if p.volume > -SLIVER_MM3]
+    inside = {k: [] for k in range(len(solid))}
+    alone = []
+    for h in hollows:
+        spot = h.vertices[:1]
+        round_it = [k for k, p in enumerate(solid) if p.volume > abs(h.volume)
+                    and np.all(p.bounds[0] <= h.bounds[0]) and np.all(p.bounds[1] >= h.bounds[1])
+                    and p.contains(spot)[0]]
+        if round_it:
+            inside[min(round_it, key=lambda k: solid[k].volume)].append(h)
+        else:
+            alone.append(h)
+    return [trimesh.util.concatenate([p, *inside[k]]) if inside[k] else p for k, p in enumerate(solid)] + alone
 
 
 def _footprint(mesh):
@@ -82,7 +110,7 @@ def snip(card_mesh, gates, plate, verbose=False):
     if verbose:
         print(f"    snip: card {card_mesh.volume:.0f} mm3 -> {opened.volume:.0f} mm3 "
               f"across {len(cutters)} gates")
-    return opened.split(only_watertight=False)
+    return bodies_of(opened)
 
 
 def check(parts, card_mesh, gates, plate):
@@ -124,7 +152,7 @@ def check(parts, card_mesh, gates, plate):
         tol_a = SMALL_AREA_TOL if wa < SMALL_MM2 else AREA_TOL
         tol_b = BBOX_TOL + (2.0 * GATE_CUT if wa < SMALL_MM2 else 0.0)
         if da <= tol_a and db <= tol_b:
-            matched[best] = (area, size, len(mesh.split(only_watertight=False)))
+            matched[best] = (area, size, len(bodies_of(mesh)))
             del unmatched[best]
         else:
             wrong.append((f"{best}?", area, size))

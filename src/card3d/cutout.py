@@ -22,14 +22,16 @@ import re
 
 import numpy as np
 
-#: features that make the part's outline: these decide a fit
-WALLS = ("Outer wall", "Inner wall", "Overhang wall")
+from .slicecheck import WALLS, _readable        # the walls decide a fit
+from .threemf import as_solid
+
 
 
 def column(meshes: dict, box, z_top: float | None = None) -> dict:
     """Each mesh cut to the block over `box` (x0, y0, x1, y1), from below the plate to `z_top` (the
     meshes' top if None). Heights are kept, so the block prints the card's own layers. Meshes with
-    nothing in the block are left out."""
+    nothing in the block are left out, and one that is not a closed solid is refused by name, because a
+    cut through it comes back empty."""
     import trimesh
     x0, y0, x1, y1 = (float(v) for v in box)
     if x1 <= x0 or y1 <= y0:
@@ -47,7 +49,7 @@ def column(meshes: dict, box, z_top: float | None = None) -> dict:
         # by more than two faces. The slicer prints such a mesh, so the cut must take it too: the
         # boolean is asked not to refuse it, and its volume is checked against a cut by planes in the
         # tests.
-        got = trimesh.boolean.intersection([m, cutter], check_volume=False)
+        got = trimesh.boolean.intersection([as_solid(m, name), cutter], check_volume=False)
         if got is not None and not got.is_empty and got.volume > 1e-6:
             out[name] = got
     return out
@@ -129,7 +131,7 @@ def layer_seconds(gcode: str) -> dict:
     x = y = 0.0
     f = 3000.0
     num = r"-?(\d+\.?\d*|\.\d+)"
-    for line in gcode.splitlines():
+    for line in _readable(gcode).splitlines():
         if line.startswith("; CHANGE_LAYER"):
             if z is not None:
                 out[z] = out.get(z, 0.0) + t

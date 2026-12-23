@@ -1,6 +1,7 @@
 import zipfile
 
 import numpy as np
+import pytest
 import trimesh
 
 from card3d import slicecheck as SC
@@ -518,3 +519,105 @@ def test_coverage_finds_a_dropped_piece_that_is_the_tallest():
     low = SC.coverage(trimesh.boolean.union([plate, fin]), sliced(2.0), (0.0, 0.0))
     assert low and all(r["covered"] == 0.0 and r["z"] > 2.0 for r in low), low
     assert SC.coverage(plate, sliced(2.0), (0.0, 0.0)) == []
+
+
+def _block_with_a_bore(infill, half=8.0, hole=3.0, layers=30, bore=10, length=20.0):
+    """A block lying along x with a hole `hole` wide through the middle `bore` layers, two walls round
+    every face and one sparse line every `infill` mm between them. Returns the lines, their features
+    and the block's corners. The true hole is `bore` layers high."""
+    every, feats = {}, {}
+    for i in range(layers):
+        z, s, f = round(0.2 * (i + 1), 3), [], []
+        opened = (layers - bore) // 2 <= i < (layers + bore) // 2
+        edges = [(half - 0.21, "Outer wall"), (half - 0.63, "Inner wall")]
+        if opened:
+            edges += [(hole / 2 + 0.21, "Outer wall"), (hole / 2 + 0.63, "Inner wall")]
+        inner = [(y, "Sparse infill") for y in np.arange((hole / 2 + 0.84 if opened else 0.0) + infill / 2, half - 0.84, infill)]
+        if i < 3 or i >= layers - 3:
+            inner = [(y, "Internal solid infill") for y in np.arange(0.21, half - 0.84, 0.42)]
+        for y, name in edges + inner:
+            s += [(0.0, sg * y, length, sg * y) for sg in (-1, 1)]
+            f += [name, name]
+        every[z], feats[z] = s, f
+    return every, feats, (0.0, -half, 0.0), (length, half, 0.2 * layers)
+
+
+def test_lying_hole_does_not_read_the_space_between_infill_lines_as_a_hole():
+    for infill in (2.0, 4.0, 5.0):
+        every, feats, lo, hi = _block_with_a_bore(infill)
+        h = SC.lying_hole(every, lo, hi, features=feats)
+        assert h == {"open_layers": 10, "height": 2.0, "width": 3.0}, (infill, h)
+
+
+def test_lying_hole_closed_by_a_line_that_crosses_its_axis():
+    every, lo, hi = _lying(26, 5.2)
+    z = sorted(every)[15]
+    every[z] = every[z] + [(2.0, -0.6, 6.0, 2.6)]         # its middle is a millimetre off the axis
+    assert SC.lying_hole(every, lo, hi)["open_layers"] == 25
+
+
+def test_standing_hole_covered_by_long_lines_reads_as_closed():
+    lines = [(6.2, y, 13.8, y) for y in np.arange(6.4, 13.7, 0.42)]
+    assert SC.standing_hole({5.0: lines}, (6.0, 6.0, 0.0), (14.0, 14.0, 10.0), 5.0)["diameter"] == 0.0
+
+
+def _ledge(absolute, reset=True):
+    """A 10 mm block whose last four layers reach 14 mm out over nothing, with relative (M83) or
+    absolute (M82) extrusion. Slicers reset the running total at each layer (`G92 E0`)."""
+    e, g = 0.0, ["M82" if absolute else "M83"]
+    for i in range(12):
+        g += ["; CHANGE_LAYER", f"; Z_HEIGHT: {0.2 * (i + 1):.1f}", "; FEATURE: Outer wall"]
+        if absolute and reset:
+            g, e = g + ["G92 E0"], 0.0
+        w = 10 if i < 8 else 24
+        for y in np.arange(0.0, 10.0, 0.4):
+            e += w * 0.03
+            g += [f"G1 X0 Y{y:.1f} F12000", f"G1 X{w} Y{y:.1f} E{e if absolute else w * 0.03:.4f}"]
+    return "\n".join(g) + "\n"
+
+
+def test_absolute_extrusion_reads_the_same_as_relative():
+    want = _ledge(False)
+    fed = [mm for _z, mm in SC.toolpath(want)[0]]
+    assert SC.overhangs(want)[0]["mm2"] > 100
+    for reset in (True, False):
+        got = _ledge(True, reset)
+        assert SC.overhangs(got) == SC.overhangs(want) and SC.in_air(got) == SC.in_air(want)
+        assert np.allclose([mm for _z, mm in SC.toolpath(got)[0]], fed, atol=0.01)
+        assert SC.travels(got) == SC.travels(want)
+    drawn = _disc_then_a_crossing(arcs=True)
+    total, g = 0.0, []
+    for ln in drawn.replace("M83", "M82").splitlines():
+        code, _e, push = ln.partition(" E")
+        total += float(push) if push else 0.0
+        g.append(f"{code} E{total:.4f}" if push else ln)
+    assert SC.cross_travel("\n".join(g) + "\n") == SC.cross_travel(drawn)
+
+
+def test_gcode_with_other_layer_comments_is_refused_and_not_read_as_clean():
+    other = _ledge(False).replace("; CHANGE_LAYER", ";LAYER_CHANGE").replace("; Z_HEIGHT: ", ";Z:")
+    for read in (SC.toolpath, SC.in_air, SC.overhangs, SC.travels, SC.cross_travel):
+        with pytest.raises(ValueError, match="CHANGE_LAYER"):
+            read(other)
+
+
+def test_gcode_that_lays_no_line_is_refused_and_not_read_as_clean():
+    from card3d import cutout
+    for text in ("", "; header\n; nothing\n", "G1 X1 Y1\nG0 X5 Y5\n",
+                 "; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG1 X1 Y1\nG1 E-0.8 F1800\nG1 E0\n"):
+        for read in (SC.toolpath, SC.in_air, SC.overhangs, SC.travels, cutout.layer_seconds):
+            with pytest.raises(ValueError, match="lays a line"):
+                read(text)
+
+
+def test_a_reset_with_no_letters_sets_the_running_total_to_zero():
+    head = "M82\nG92 E0\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X0 Y0\nG1 X10 Y0 E1\n"
+    whole = SC.toolpath(head + "G1 X10 Y10 E2\nG1 X0 Y10 E3\n")
+    assert whole[0] == [(0.2, 3.0)]
+    assert SC.toolpath(head + "G92 ; all axes\nG1 X10 Y10 E1\nG1 X0 Y10 E2\n") == whole
+
+
+def test_lying_hole_refuses_features_that_were_not_filled():
+    every = {0.2: [(0, 0, 10, 0)]}
+    with pytest.raises(ValueError, match="same toolpath call"):
+        SC.lying_hole(every, (0, -2, 0), (10, 2, 1), features={})

@@ -227,7 +227,7 @@ def male(kind, size, axis, at, length=None, backset=None, neck=None):
         m = m.intersection(box)
         reach = ball_reach(size) if length is None else float(length)
         neck_d = ball_neck(size) if neck is None else float(neck)
-        neck_l = reach + back + keep
+        neck_l = reach + back                # from `back` behind the joint point to the ball's middle
         stem = trimesh.creation.cylinder(radius=neck_d / 2.0, height=neck_l)
         # the neck runs from inside the child's own material up to the middle of the ball
         stem.apply_translation([0, 0, -neck_l / 2.0])

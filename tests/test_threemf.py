@@ -113,3 +113,30 @@ def test_an_inlay_whose_room_was_filled_again_is_refused(tmp_path):
     assert threemf.overlaps([(plate, 1, "plate"), (inlay, 2, "inlay")]) == []
     assert threemf.overlaps([(full, 1, "plate"), (inlay, 1, "inlay")]) == []
     threemf.write(tmp_path / "b.3mf", [(full, 1, "plate"), (inlay, 2, "inlay")], allow_overlap=True)
+
+
+def test_a_part_that_is_not_closed_is_refused_and_not_read_as_sharing_nothing(tmp_path):
+    _plate, inlay = _plate_and_inlay()
+    full = trimesh.creation.box(extents=(20, 20, 2))
+    full.apply_translation((0, 0, 1))
+    f = full.faces
+    broken = {"a triangle missing": np.delete(f, 0, axis=0), "one doubled": np.vstack([f, f[:1]]),
+              "one turned over": np.vstack([f[:1, ::-1], f[1:]])}
+    for how, faces in broken.items():
+        bad = trimesh.Trimesh(full.vertices, faces, process=False)
+        with pytest.raises(ValueError, match="plate is not a closed solid"):
+            threemf.write(tmp_path / "a.3mf", [(bad, 1, "plate"), (inlay, 2, "inlay")])
+            pytest.fail(how)
+    # corners that were never merged are the same solid, and it still overlaps
+    loose = trimesh.Trimesh(full.triangles.reshape(-1, 3), np.arange(len(f) * 3).reshape(-1, 3), process=False)
+    assert threemf.overlaps([(loose, 1, "plate"), (inlay, 2, "inlay")])
+    # and a part that meets no other is written as before
+    away = inlay.copy()
+    away.apply_translation((50, 0, 0))
+    threemf.write(tmp_path / "b.3mf", [(bad, 1, "plate"), (away, 2, "inlay")])
+
+
+def test_a_part_name_reads_back_as_it_was_written(tmp_path):
+    body = trimesh.creation.box(extents=(5, 5, 2))
+    threemf.write(tmp_path / "n.3mf", [(body, 1, 'nuts & "bolts" <M3>')])
+    assert threemf.filaments(tmp_path / "n.3mf")["parts"] == {'nuts & "bolts" <M3>': 1}
