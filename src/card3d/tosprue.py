@@ -38,6 +38,7 @@ from base3d.mesh import surface_points as _surface_points
 from card3d import joints as J
 from card3d import simulator as S
 from card3d import sprue
+from card3d.roundtrip import SLIVER_MM3, bodies_of
 
 OUT = pathlib.Path.cwd() / "card"
 
@@ -60,7 +61,6 @@ NECK_L = 1.0             # how far the neck runs out from the part, room for the
 BED = sprue.BED
 
 
-SLIVER_MM3 = 1.0         # a shell smaller than this is tessellation noise, not a part
 
 
 def heal(mesh, verbose=False):
@@ -764,7 +764,7 @@ def seated(parts, made, verbose=False, twins=None):
                     # would be what the loop exits holding.
                     cut = q.slice_plane(plane_origin=[0, 0, step], plane_normal=[0, 0, 1], cap=True)
                     if (cut is None or not len(cut.faces) or not cut.is_watertight
-                            or len(cut.split(only_watertight=False)) > 1 or not cut.is_volume):
+                            or len(bodies_of(cut)) > 1 or not cut.is_volume):
                         continue                   # `s`, `d` and `a` still describe the last sound cut
                     # A sole deep enough to split the part into several bodies is a cut, not a
                     # sole. A part that is not a single volume fails the whole card union, which
@@ -2394,7 +2394,7 @@ def build(inner_w=200.0, verbose=True, with_base=False, orient=False, pack=True,
                      f"{planned[0]:.1f} x {planned[1]:.1f}, something reaches past the frame")
     bed = sprue.BED if bed is None else bed
     fits = W <= bed[0] and H <= bed[1] and (len(bed) < 3 or tall <= bed[2])
-    bodies = len(card.split(only_watertight=False))
+    bodies = len(bodies_of(card))
     if verbose:
         print(f"  {len(placed)} parts on a card {W:.1f} x {H:.1f} x {tall:.1f} mm, "
               f"{len(gates)} gates, {bodies} body(ies)")
@@ -2547,7 +2547,7 @@ def snip(card, gate_solids, gate_axes=None, parts=None, owners=None):
                 continue
     else:
         opened = card.difference(tool)
-    return [p for p in opened.split(only_watertight=False) if abs(p.volume) >= SLIVER_MM3]
+    return [p for p in bodies_of(opened) if abs(p.volume) >= SLIVER_MM3]
 
 
 def round_trip(got, verbose=True):

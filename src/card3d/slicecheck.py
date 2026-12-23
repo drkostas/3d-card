@@ -84,6 +84,44 @@ def _arc(x, y, nx, ny, i, j, clockwise, step_mm=0.5):
             for k in range(n)]
 
 
+def _readable(gcode: str) -> str:
+    """The G-code as every reader here takes it: with layer comments, and with relative extrusion.
+
+    The readers find a layer by its `; CHANGE_LAYER` line. G-code that marks its layers in another way
+    (`;LAYER_CHANGE`, `;LAYER:0`) has none, and every reading of it came back empty, which looks the
+    same as a clean slice, so it raises `ValueError`.
+
+    After `M82` the E value is the filament's running total and not the filament of one move. Each E
+    is then written as what its own move pushes, following the resets (`G92 E0`), and the rest of the
+    text is unchanged."""
+    if "; CHANGE_LAYER" not in gcode and re.search(r"^G[123] [^;\n]*\bE-?[\d.]", gcode, re.M):
+        raise ValueError("this G-code has no '; CHANGE_LAYER' lines, so its layers cannot be read. "
+                         "Bambu Studio and OrcaSlicer write them for a Bambu Lab printer")
+    if not re.search(r"^M82\b", gcode, re.M):
+        return gcode
+    out, absolute, at = [], False, 0.0
+    for line in gcode.splitlines():
+        word = line[:3]
+        if word == "M82":
+            absolute = True
+            continue
+        if word == "M83":
+            absolute = False
+        elif word in ("G0 ", "G1 ", "G2 ", "G3 ", "G92"):
+            code, mark, note = line.partition(";")
+            m = re.search(r"\bE(-?(?:\d+\.?\d*|\.\d+))", code)
+            if m and word == "G92":
+                at = float(m.group(1))
+            elif m and absolute:
+                e = float(m.group(1))
+                line = f"{code[:m.start()]}E{e - at:.5f}{code[m.end():]}{mark}{note}"
+                at = e
+            elif m:
+                at += float(m.group(1))
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 #: features that print the prime tower, not the card: left out of every reading of the card
 TOWER_FEATURES = ("Prime tower", "Wipe tower")
 
@@ -106,9 +144,9 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
     `every`'s segments for that layer."""
     layers, segs = [], []
     x = y = z = 0.0
-    e_rel, feature, layer = True, "", 0
+    feature, layer = "", 0
     cur = 0.0
-    for line in gcode.splitlines():
+    for line in _readable(gcode).splitlines():
         if line.startswith("; CHANGE_LAYER"):
             if layer:
                 layers.append((z, cur))
@@ -121,10 +159,6 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
         if line.startswith("; FEATURE:"):
             feature = line.split(":", 1)[1].strip()
             continue
-        if line.startswith("M83"):
-            e_rel = True
-        elif line.startswith("M82"):
-            e_rel = False
         if not (line.startswith("G1 ") or line.startswith("G0 ") or line.startswith("G2 ") or line.startswith("G3 ")):
             continue
         code = line.split(";", 1)[0]
@@ -139,7 +173,7 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
         # Lines laid before the first layer change are the printer's own start code. Several printers
         # draw a purge line there, and filed as a layer at height 0 it stood under the card's first
         # layer, which then read as printed in the air from end to end.
-        if layer and e > 0 and e_rel and laid and feature not in TOWER_FEATURES:
+        if layer and e > 0 and laid and feature not in TOWER_FEATURES:
             cur += e
             # Round walls are arcs. The slicer fits arcs (G2 clockwise, G3 counter-clockwise, centre
             # at I, J from the start), and a full circle is one arc that ends where it starts: read as
@@ -161,6 +195,9 @@ def toolpath(gcode: str, every: dict | None = None, features: dict | None = None
 
 #: how far from an island's outline its own brim may start, in mm, on top of the slice's `brim_object_gap`
 BRIM_NEAR_MM = 1.0
+
+#: features that draw a part's outline and its holes
+WALLS = ("Outer wall", "Inner wall", "Overhang wall")
 
 #: features printed in the air on purpose, left out of `in_air`'s count (still read as support)
 BRIDGES = ("Bridge", "Internal Bridge")
@@ -283,46 +320,68 @@ def overhangs(gcode: str, lookback: int = 2, line_w: float = 0.42, res: float = 
 SAME_PRINT_MM = 0.1
 
 
-def _lines_in(every: dict, z: float, lo, hi) -> np.ndarray:
-    """The extrusion segments of layer `z` whose middles lie in the box `lo` to `hi` (x and y)."""
+def _in_box(every: dict, z: float, lo, hi) -> np.ndarray:
+    """Which extrusion segments of layer `z` have their middles in the box `lo` to `hi` (x and y)."""
     s = np.asarray(every.get(z, ()), dtype=float).reshape(-1, 4)
     c = (s[:, :2] + s[:, 2:]) / 2
-    return s[(c[:, 0] > lo[0]) & (c[:, 0] < hi[0]) & (c[:, 1] > lo[1]) & (c[:, 1] < hi[1])]
+    return (c[:, 0] > lo[0]) & (c[:, 0] < hi[0]) & (c[:, 1] > lo[1]) & (c[:, 1] < hi[1])
 
 
-def lying_hole(every: dict, lo, hi, line_w: float = 0.42) -> dict:
+def _lines_in(every: dict, z: float, lo, hi) -> np.ndarray:
+    """The extrusion segments of layer `z` whose middles lie in the box `lo` to `hi` (x and y)."""
+    return np.asarray(every.get(z, ()), dtype=float).reshape(-1, 4)[_in_box(every, z, lo, hi)]
+
+
+def lying_hole(every: dict, lo, hi, line_w: float = 0.42, features: dict | None = None) -> dict:
     """A hole through a part lying down, as the G-code prints it. `every` is what `toolpath` fills and
     `lo`, `hi` are the corners of the part on the plate, with the hole running along its longer side.
-    A layer is open when no line passes within `line_w` of the hole's axis. The height moves only in
-    whole layers (`open_layers`, `height`), so a test that varies this hole has to step whole layers.
-    The width is the widest gap across the lines of the middle open layer, less one line."""
+    A layer is open when no line passes within `line_w` of the hole's axis and there is a line on each
+    side of it. The height moves only in whole layers (`open_layers`, `height`), so a test that varies
+    this hole has to step whole layers. The width is the gap round the axis on the middle open layer,
+    less one line.
+
+    Give `features` (what `toolpath` fills beside `every`) for a part thick enough to have sparse
+    infill. The space between two infill lines looks like a hole to the lines alone, so without the
+    features a 2 mm hole in a 16 mm block read 4.8 mm. With them a layer is open only when the nearest
+    line on each side of the axis is a wall, which is what bounds a hole."""
     along_x = (hi[0] - lo[0]) > (hi[1] - lo[1])
     i = 1 if along_x else 0
     mid = (lo[i] + hi[i]) / 2
     zs = sorted(z for z in every if lo[2] < z <= hi[2] + 1e-6)
-    opened = []
+    gaps = {}
     for z in zs:
-        s = _lines_in(every, z, lo, hi)
-        across = (s[:, i] + s[:, i + 2]) / 2
-        if not len(s) or np.abs(across - mid).min() > line_w:
-            opened.append(z)
-    if not opened:
+        keep = _in_box(every, z, lo, hi)
+        s = np.asarray(every.get(z, ()), dtype=float).reshape(-1, 4)[keep]
+        a, b = s[:, i] - mid, s[:, i + 2] - mid
+        near = np.where(a * b <= 0, 0.0, np.minimum(np.abs(a), np.abs(b)))
+        left, right = a + b < 0, a + b > 0
+        if not left.any() or not right.any() or near.min() <= line_w:
+            continue
+        if features is not None:
+            f = np.asarray(features.get(z, [""] * len(keep)), dtype=object)[keep]
+            if any(f[side][np.argmin(near[side])] not in WALLS for side in (left, right)):
+                continue
+        gaps[z] = float(near[left].min() + near[right].min())
+    if not gaps:
         return {"open_layers": 0, "height": 0.0, "width": 0.0}
+    opened = list(gaps)
     step = min(b - a for a, b in zip(zs[:-1], zs[1:])) if len(zs) > 1 else 0.0
-    s = _lines_in(every, opened[len(opened) // 2], lo, hi)
-    across = np.sort(np.r_[s[:, i], s[:, i + 2]])
     return {"open_layers": len(opened), "height": round(len(opened) * step, 3),
-            "width": round(float(np.diff(across).max()) - line_w, 3)}
+            "width": round(gaps[opened[len(opened) // 2]] - line_w, 3)}
 
 
 def standing_hole(every: dict, lo, hi, z: float, line_w: float = 0.42) -> dict:
     """A hole standing upright in a part whose round body fills `lo` to `hi`, read on the layer nearest
-    `z`: the diameter is twice the nearest line to the centre, less half a line each side."""
+    `z`: the diameter is twice the nearest line to the centre, less half a line each side, and 0 where
+    a line crosses the centre, so the hole is covered there."""
     near = min(every, key=lambda k: abs(k - z))
     s = _lines_in(every, near, lo, hi)
     c = (np.asarray(lo[:2], dtype=float) + np.asarray(hi[:2], dtype=float)) / 2
-    r = np.linalg.norm(np.r_[s[:, :2], s[:, 2:]] - c, axis=1)
-    return {"diameter": round(2 * float(r.min()) - line_w, 3)}
+    a, d = s[:, :2], s[:, 2:] - s[:, :2]
+    # the nearest point of each whole line, since a long line over the hole has both ends outside it
+    t = np.clip(((c - a) * d).sum(axis=1) / np.maximum((d * d).sum(axis=1), 1e-12), 0.0, 1.0)
+    r = np.linalg.norm(a + d * t[:, None] - c, axis=1)
+    return {"diameter": max(0.0, round(2 * float(r.min()) - line_w, 3))}
 
 
 def same_print(readings: dict, step: float = SAME_PRINT_MM) -> list:
@@ -368,7 +427,7 @@ def travels(gcode: str, line_w: float = 0.42) -> dict:
     """
     per = []
     x = y = z = 0.0
-    e_rel, layer = True, 0
+    layer = 0
     lines, moves, retracts, pulled = [], [], 0, False
 
     def close():
@@ -404,7 +463,7 @@ def travels(gcode: str, line_w: float = 0.42) -> dict:
                     "travel_mm": round(sum(float(np.hypot(c - a, d - b)) for a, b, c, d in moves), 1),
                     "air_mm": round(air, 1), "crossings": crossings})
 
-    for line in gcode.splitlines():
+    for line in _readable(gcode).splitlines():
         if line.startswith("; CHANGE_LAYER"):
             close()
             layer += 1
@@ -413,17 +472,13 @@ def travels(gcode: str, line_w: float = 0.42) -> dict:
         if line.startswith("; Z_HEIGHT:"):
             z = float(line.split(":")[1])
             continue
-        if line.startswith("M83"):
-            e_rel = True
-        elif line.startswith("M82"):
-            e_rel = False
         if not (line.startswith("G1 ") or line.startswith("G0 ") or line.startswith("G2 ") or line.startswith("G3 ")):
             continue
         code = line.split(";", 1)[0]
         vals = dict((w[0], float(w[1:])) for w in code.split()[1:] if len(w) > 1 and w[0] in "XYZEIJ" and
                     re.fullmatch(r"-?(\d+\.?\d*|\.\d+)", w[1:]))
         nx, ny = vals.get("X", x), vals.get("Y", y)
-        e = vals.get("E", 0.0) if e_rel else 0.0
+        e = vals.get("E", 0.0)
         moved = (nx, ny) != (x, y)
         if layer:
             if e < 0:
@@ -806,7 +861,7 @@ def cross_travel(gcode: str, cell: float | None = None, width: float = 0.42) -> 
     tool, z, x, y, feat, w = None, 0.0, 0.0, 0.0, "", float(width)
     lines: dict = {}
     moves = []
-    for line in gcode.splitlines():
+    for line in _readable(gcode).splitlines():
         if line.startswith("; Z_HEIGHT:"):
             z = round(float(line.split(":")[1]), 3)
             continue

@@ -225,11 +225,12 @@ def best_orientation(mesh, peg_axes=(), bed_min=BED_MIN_MM2):
     The score is not least support. A part with almost no overhang can still fail if it balances on
     a peg tip with 11 mm2 touching the plate. Bed contact is scored first, because a part that comes
     loose part way through the print fails however little support it needed. Support area comes
-    second and keeping pegs in the strong plane third.
+    second and keeping pegs in the strong plane third. An orientation with at least `bed_min` mm2 on
+    the plate always wins over one with less, however well the other scores.
 
     Returns (score, rotation, overhang_report, worst_peg_angle, placed_mesh).
     """
-    best = None
+    best = safe = None
     for r in candidate_orientations():
         m = mesh.copy()
         if r is not None:
@@ -241,6 +242,8 @@ def best_orientation(mesh, peg_axes=(), bed_min=BED_MIN_MM2):
         score = (min(rep["bed_area"], 600.0) / 600.0) * 2.0 \
             - rep["support_frac"] * 1.5 \
             - (pegs / 90.0) * 0.6
-        if best is None or score > best[0]:
+        held = rep["bed_area"] >= bed_min
+        if best is None or (held, score) > (safe, best[0]):
+            safe = held
             best = (score, r, rep, pegs, m)
     return best

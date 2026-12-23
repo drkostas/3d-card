@@ -125,3 +125,41 @@ def test_a_ball_socket_is_cut_with_the_gap_it_is_given():
         d = np.linalg.norm(cut.vertices - c, axis=1)
         # the cavity's own vertices lie on the sphere of the ball plus its gap
         assert abs(float(np.percentile(d, 5)) - want) < 0.02, (gap, np.percentile(d, 5))
+
+
+def test_every_joint_is_buried_as_deep_as_asked_and_no_deeper():
+    for kind in ("peg", "pivot", "ball"):
+        for size in (3.0, 5.0, 8.0):
+            for back in (0.0, 1.5, None):
+                m = J.male(kind, size, (0, 0, 1), (0, 0, 0), backset=back)
+                deep = J.BACKSET if back is None else back
+                assert abs(-m.bounds[0][2] - deep) < 1e-6, (kind, size, back)
+                assert m.is_volume and m.body_count == 1, (kind, size, back)
+
+
+def test_a_balls_backset_leaves_the_part_that_enters_the_socket_alone():
+    shallow, deep = (J.male("ball", 5.0, (0, 0, 1), (0, 0, 0), backset=b) for b in (0.0, 3.5))
+    above = deep.slice_plane([0, 0, 0], [0, 0, 1], cap=True)
+    assert abs(above.volume - shallow.volume) < 0.02 and np.allclose(above.bounds, shallow.bounds, atol=1e-6)
+
+
+def test_best_orientation_keeps_to_the_least_first_layer_asked_for():
+    # a flat top on a narrow foot: standing on the foot needs less support, lying on the top holds better
+    part = trimesh.boolean.union([trimesh.creation.box(bounds=[[-6, -6, 0], [6, 6, 30]]),
+                                  trimesh.creation.box(bounds=[[-6, -1, 0], [30, 1, 30]])])
+    free = S.best_orientation(part, bed_min=0.0)
+    areas = []
+    for r in S.candidate_orientations():
+        m = part.copy()
+        if r is not None:
+            m.apply_transform(r)
+        areas.append(S.overhang_report(m)["bed_area"])
+    asked = max(areas) - 1.0
+    got = S.best_orientation(part, bed_min=asked)
+    assert got[2]["bed_area"] >= asked > 0
+    assert S.best_orientation(part, bed_min=1e9)[0] == free[0]     # none reaches it: the best score is kept
+
+
+def test_a_hollow_part_comes_back_whole_from_the_flat_round_trip():
+    hollow = trimesh.boolean.difference([trimesh.creation.box((24, 24, 24)), trimesh.creation.box((16, 16, 16))])
+    assert len(roundtrip.snip(hollow, [(100.0, 0.0, 2.0)], 24.0)) == 1

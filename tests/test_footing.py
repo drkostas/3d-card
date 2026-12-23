@@ -306,3 +306,23 @@ def test_a_prop_too_slender_to_stand_is_left_out_and_reported():
     low.apply_translation([1.0 + 0.7, 0, 5])
     ps, info = F.props([trimesh.boolean.union([wall, low])], gap_xy=0.0, above=2.0)
     assert len(ps) == 1, info
+
+
+def test_a_prop_does_not_go_through_a_plate_thinner_than_two_layers():
+    block = trimesh.creation.box(bounds=[[0, 0, 0], [10, 10, 12]])
+    ledge = trimesh.boolean.union([block, trimesh.creation.box(bounds=[[9, 0, 6], [18, 10, 8]])])
+    assert len(F.props([ledge])[0]) == 1                          # the ledge does want a prop
+    for low in np.arange(1.95, 3.0, 0.1):
+        plate = trimesh.boolean.union([trimesh.creation.box(bounds=[[11, 1, low], [17, 9, low + 0.3]]),
+                                       trimesh.creation.box(bounds=[[16, 8, 0], [17, 9, low + 0.1]])])
+        for p in F.props([ledge, plate])[0]:
+            assert trimesh.boolean.intersection([p, plate]).volume < 1e-3, low
+
+
+def test_two_bodies_that_overlap_in_one_mesh_stand_on_both():
+    a, b = (trimesh.creation.box(bounds=[[x, 0, 0], [x + 10, 10, 4]]) for x in (0, 4))
+    assert F.footing(trimesh.util.concatenate([a, b]))["area_mm2"] == 140.0
+    ring = trimesh.creation.annulus(r_min=6.0, r_max=9.0, height=4.0)
+    pin = trimesh.creation.cylinder(radius=2.0, height=4.0)
+    both = F.footing(trimesh.util.concatenate([ring, pin]))["area_mm2"]      # a hole stays a hole, and a pin in it stands
+    assert abs(both - np.pi * (81 - 36 + 4)) < 2.0

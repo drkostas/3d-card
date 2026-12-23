@@ -73,11 +73,18 @@ def _cut(mesh, z):
                 polys.append(p)
     if not polys:
         return Polygon()
-    # an outline inside another is a hole: the symmetric difference sorts that out in any order
-    out = polys[0]
-    for p in polys[1:]:
-        out = out.symmetric_difference(p)
-    return out
+    if len(polys) == 1:
+        return polys[0]
+    # An outline inside another is a hole, and one inside that is solid again. Outlines that only cross
+    # are two bodies that overlap, so both are kept whole and joined.
+    polys.sort(key=lambda p: -p.area)
+    inside = [[j for j in range(i) if polys[j].contains(p)] for i, p in enumerate(polys)]
+    solid = []
+    for i, p in enumerate(polys):
+        if len(inside[i]) % 2 == 0:
+            holes = [polys[k] for k in range(i + 1, len(polys)) if i in inside[k] and len(inside[k]) == len(inside[i]) + 1]
+            solid.append(p.difference(unary_union(holes)) if holes else p)
+    return unary_union(solid)
 
 
 def footing(mesh, layer: float = 0.2) -> dict:
@@ -319,6 +326,15 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
     z0 = min(float(m.bounds[0][2]) for m in meshes)
     rel = [m.copy().apply_translation([0.0, 0.0, -z0]) for m in meshes]
     out, info = [], []
+    cuts: dict = {}
+
+    def section(k):
+        """Every body's cross-section at height `k`, kept, since the undersides share their heights."""
+        k = round(float(k), 6)
+        if k not in cuts:
+            cuts[k] = unary_union([_cut(o, k) for o in rel])
+        return cuts[k]
+
     for idx, m in enumerate(rel):
         n, c = np.asarray(m.face_normals), np.asarray(m.triangles_center)
         sel = np.nonzero((n[:, 2] < -flat) & (c[:, 2] > above))[0]
@@ -350,8 +366,10 @@ def props(meshes, gap_z: float = SHEET_GAP_Z, gap_xy: float = PROP_GAP_XY, min_m
                                  "held_mm2": 0.0, "bridged": round(on, 2)})
                     continue
                 room = foot
-                for k in np.arange(layer / 2.0, top, layer * 2.0):
-                    below = unary_union([_cut(o, float(k)) for o in rel])
+                # Every layer is read. A plate one or two layers thick fits between two readings taken
+                # further apart, and the prop then went straight through it.
+                for k in np.arange(layer / 2.0, top, layer):
+                    below = section(k)
                     if not below.is_empty:
                         room = room.difference(below.buffer(gap_xy))
                     if room.is_empty:

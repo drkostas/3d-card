@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.24.0
+
+Readings that looked clean when nothing had been read, and a few parts that were read wrongly. Each has a test that fails on 0.23.0.
+
+- **A mesh that is not a closed solid is refused by name.** `threemf.overlaps` (and so `threemf.write`) and `cutout.column` cut meshes with a boolean that answers "nothing" for a mesh with a triangle missing, doubled or turned over, so an overlap went unseen and a part was missing from a test block. They now raise `ValueError` with the part's name. A mesh whose corners were never merged is read correctly.
+- **`slicecheck` reads absolute extrusion.** After `M82` every reader answered a clean slice, because the E values were skipped or taken for one move's filament. They are now read as the difference from the move before, following `G92 E`.
+- **`slicecheck` refuses G-code without `; CHANGE_LAYER` lines.** It has no layers that can be read, and every check of it passed. It now raises `ValueError`.
+- **`slicecheck.lying_hole` can tell a hole from sparse infill.** Give it the `features` that `toolpath` fills. A 2 mm hole in a 16 mm block read 4.8 mm high, because the space between two infill lines counted as open. A layer that a line crosses at the axis no longer counts either.
+- **`slicecheck.standing_hole` reads 0 for a hole that is covered.** It measured only the ends of the lines, so a hole under long solid lines read as open.
+- **A ball's stem is as deep as its `backset`.** It went deeper by the length of the flat on the ball (1.4 mm on a 3 mm ball), and could come out of the far side of a thin part. What stands out of the part is unchanged, so fits are too.
+- **`footing.props` no longer puts a prop through a thin plate.** It looked for what lies below at every second layer, and a plate one or two layers thick fits between two looks.
+- **`footing` counts two bodies that overlap in one mesh.** Where they overlapped was read as a hole.
+- **A part with a hollow sealed inside it passes the round trip.** The hollow's wall was counted as a body of its own, so the card read as two bodies and the part as missing. `roundtrip.bodies_of(mesh)` gives the bodies with their hollows.
+- **`simulator.best_orientation` uses `bed_min`.** It had no effect. An orientation with that much on the plate now wins over any with less.
+- `threemf.filaments` gives part names back as they were written. `nuts & bolts` came back as `nuts &amp; bolts`.
+
 ## 0.23.0
 
 Cards the layout got wrong, each with a test that fails on 0.22.1.

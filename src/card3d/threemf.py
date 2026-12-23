@@ -87,6 +87,23 @@ def _opts(p):
 OVERLAP_MM3 = 0.05
 
 
+def as_solid(mesh, name):
+    """`mesh` with its corners merged, or a `ValueError` naming it when a boolean cannot read it.
+
+    A boolean asked not to check its input answers "nothing" for a mesh with a hole in it, a doubled
+    face or a face turned over, and that answer reads the same as "these two share no space". A mesh
+    whose edges are shared by four faces (two bodies touching along a line) is read correctly, so it
+    passes here."""
+    import manifold3d
+    m = mesh.copy()
+    m.merge_vertices()
+    got = manifold3d.Manifold(manifold3d.Mesh(np.asarray(m.vertices, np.float32), np.asarray(m.faces, np.uint32)))
+    if got.status() != manifold3d.Error.NoError:
+        raise ValueError(f"{name} is not a closed solid ({got.status().name}), so what it shares with "
+                         "another body cannot be read. Repair the mesh first")
+    return m
+
+
 def overlaps(parts, tol_mm3: float = OVERLAP_MM3) -> list:
     """Every pair of printed parts with different filaments that fill the same space.
 
@@ -94,19 +111,26 @@ def overlaps(parts, tol_mm3: float = OVERLAP_MM3) -> list:
     black can print white (or white over black) with no warning. This happens when a room cut for
     a detail is filled again later, for example by joining the whole part back onto the card after
     the cut. Returns `[(name_a, name_b, mm3)]` for each pair sharing more than `tol_mm3`; parts that
-    only touch share nothing. Modifiers and other volumes that are not printed are left out.
+    only touch share nothing. Modifiers and other volumes that are not printed are left out. A part
+    that is not a closed solid cannot be compared, so it raises `ValueError` once its box meets another's.
     """
     printed = [p for p in parts if _opts(p)[0] == "part"]
-    out = []
+    out, solid = [], {}
+
+    def read(k):
+        if k not in solid:
+            solid[k] = as_solid(printed[k][0], printed[k][2])
+        return solid[k]
+
     for i, a in enumerate(printed):
-        for b in printed[i + 1:]:
+        for j, b in enumerate(printed[i + 1:], start=i + 1):
             if int(a[1]) == int(b[1]):
                 continue
             lo = np.maximum(a[0].bounds[0], b[0].bounds[0])
             hi = np.minimum(a[0].bounds[1], b[0].bounds[1])
             if np.any(hi - lo <= 0):
                 continue
-            both = trimesh.boolean.intersection([a[0], b[0]], check_volume=False)
+            both = trimesh.boolean.intersection([read(i), read(j)], check_volume=False)
             v = 0.0 if both is None or both.is_empty else abs(float(both.volume))
             if v > tol_mm3:
                 out.append((str(a[2]), str(b[2]), round(v, 3)))
@@ -197,6 +221,7 @@ def write(path, parts, nozzles=None, name="object", at=(128.0, 128.0), thumbnail
 
 def filaments(path) -> dict:
     """{part name: filament slot} and the plate's filament map, read back from a 3MF `write` made."""
+    import html
     import re
     with zipfile.ZipFile(path) as z:
         s = z.read("Metadata/model_settings.config").decode()
@@ -205,6 +230,6 @@ def filaments(path) -> dict:
         nm = re.search(r'key="name" value="([^"]*)"', part)
         ex = re.search(r'key="extruder" value="(\d+)"', part)
         if nm and ex:
-            out[nm.group(1)] = int(ex.group(1))
+            out[html.unescape(nm.group(1))] = int(ex.group(1))
     m = re.search(r'key="filament_maps" value="([^"]*)"', s)
     return {"parts": out, "nozzles": [int(x) for x in m.group(1).split()] if m else None}
