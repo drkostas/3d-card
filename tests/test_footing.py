@@ -326,3 +326,24 @@ def test_two_bodies_that_overlap_in_one_mesh_stand_on_both():
     pin = trimesh.creation.cylinder(radius=2.0, height=4.0)
     both = F.footing(trimesh.util.concatenate([ring, pin]))["area_mm2"]      # a hole stays a hole, and a pin in it stands
     assert abs(both - np.pi * (81 - 36 + 4)) < 2.0
+
+
+def test_a_pin_inside_a_block_is_not_read_as_a_hole():
+    block = trimesh.creation.box(bounds=[[0, 0, 0], [20, 20, 5]])
+    pin = trimesh.creation.cylinder(radius=3.0, height=5.0)
+    pin.apply_translation((10, 10, 2.5))
+    alone = F.footing(block)
+    assert F.footing(trimesh.util.concatenate([block, pin])) == alone
+    assert (alone["area_mm2"], alone["width_mm"]) == (400.0, 20.0)
+    inside_out = trimesh.creation.annulus(r_min=6.0, r_max=9.0, height=4.0)
+    want = F.footing(inside_out)["area_mm2"]
+    inside_out.invert()
+    assert F.footing(inside_out)["area_mm2"] == want                        # its hole is still a hole
+
+
+def test_a_hollow_with_a_ball_in_it_is_cut_as_a_ring_and_a_disc():
+    wall = trimesh.creation.box((20, 20, 20))
+    hollow = trimesh.creation.box((10, 10, 10))
+    hollow.invert()
+    ball = trimesh.creation.box((4, 4, 4))
+    assert abs(F._cut(trimesh.util.concatenate([wall, hollow, ball]), 0.5).area - (400 - 100 + 16)) < 1e-6

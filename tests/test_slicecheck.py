@@ -599,3 +599,25 @@ def test_gcode_with_other_layer_comments_is_refused_and_not_read_as_clean():
     for read in (SC.toolpath, SC.in_air, SC.overhangs, SC.travels, SC.cross_travel):
         with pytest.raises(ValueError, match="CHANGE_LAYER"):
             read(other)
+
+
+def test_gcode_that_lays_no_line_is_refused_and_not_read_as_clean():
+    from card3d import cutout
+    for text in ("", "; header\n; nothing\n", "G1 X1 Y1\nG0 X5 Y5\n",
+                 "; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG1 X1 Y1\nG1 E-0.8 F1800\nG1 E0\n"):
+        for read in (SC.toolpath, SC.in_air, SC.overhangs, SC.travels, cutout.layer_seconds):
+            with pytest.raises(ValueError, match="lays a line"):
+                read(text)
+
+
+def test_a_reset_with_no_letters_sets_the_running_total_to_zero():
+    head = "M82\nG92 E0\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X0 Y0\nG1 X10 Y0 E1\n"
+    whole = SC.toolpath(head + "G1 X10 Y10 E2\nG1 X0 Y10 E3\n")
+    assert whole[0] == [(0.2, 3.0)]
+    assert SC.toolpath(head + "G92 ; all axes\nG1 X10 Y10 E1\nG1 X0 Y10 E2\n") == whole
+
+
+def test_lying_hole_refuses_features_that_were_not_filled():
+    every = {0.2: [(0, 0, 10, 0)]}
+    with pytest.raises(ValueError, match="same toolpath call"):
+        SC.lying_hole(every, (0, -2, 0), (10, 2, 1), features={})

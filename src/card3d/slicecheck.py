@@ -89,12 +89,15 @@ def _readable(gcode: str) -> str:
 
     The readers find a layer by its `; CHANGE_LAYER` line. G-code that marks its layers in another way
     (`;LAYER_CHANGE`, `;LAYER:0`) has none, and every reading of it came back empty, which looks the
-    same as a clean slice, so it raises `ValueError`.
+    same as a clean slice, so it raises `ValueError`. So does a text in which no move lays a line (an
+    empty file, or one cut off in the start code).
 
     After `M82` the E value is the filament's running total and not the filament of one move. Each E
     is then written as what its own move pushes, following the resets (`G92 E0`), and the rest of the
     text is unchanged."""
-    if "; CHANGE_LAYER" not in gcode and re.search(r"^G[123] [^;\n]*\bE-?[\d.]", gcode, re.M):
+    if not re.search(r"^G[123] [^;\n]*\bE[\d.]*[1-9]", gcode, re.M):
+        raise ValueError("no move in this G-code lays a line, so there is no slice in it to read")
+    if "; CHANGE_LAYER" not in gcode:
         raise ValueError("this G-code has no '; CHANGE_LAYER' lines, so its layers cannot be read. "
                          "Bambu Studio and OrcaSlicer write them for a Bambu Lab printer")
     if not re.search(r"^M82\b", gcode, re.M):
@@ -118,6 +121,8 @@ def _readable(gcode: str) -> str:
                 at = e
             elif m:
                 at += float(m.group(1))
+            elif word == "G92" and not re.search(r"\b[A-Z]-?[\d.]", code[3:]):
+                at = 0.0                              # G92 with no letters sets every axis to 0
         out.append(line)
     return "\n".join(out) + "\n"
 
@@ -343,11 +348,14 @@ def lying_hole(every: dict, lo, hi, line_w: float = 0.42, features: dict | None 
     Give `features` (what `toolpath` fills beside `every`) for a part thick enough to have sparse
     infill. The space between two infill lines looks like a hole to the lines alone, so without the
     features a 2 mm hole in a 16 mm block read 4.8 mm. With them a layer is open only when the nearest
-    line on each side of the axis is a wall, which is what bounds a hole."""
+    line on each side of the axis is a wall, which is what bounds a hole. A layer in `every` that
+    `features` does not have raises `ValueError`, since it would read as closed."""
     along_x = (hi[0] - lo[0]) > (hi[1] - lo[1])
     i = 1 if along_x else 0
     mid = (lo[i] + hi[i]) / 2
     zs = sorted(z for z in every if lo[2] < z <= hi[2] + 1e-6)
+    if features is not None and any(z not in features for z in zs):
+        raise ValueError("`features` has no entry for a layer in `every`. Fill both in the same toolpath call")
     gaps = {}
     for z in zs:
         keep = _in_box(every, z, lo, hi)
