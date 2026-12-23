@@ -144,20 +144,12 @@ def test_a_balls_backset_leaves_the_part_that_enters_the_socket_alone():
 
 
 def test_best_orientation_keeps_to_the_least_first_layer_asked_for():
-    # a flat top on a narrow foot: standing on the foot needs less support, lying on the top holds better
-    part = trimesh.boolean.union([trimesh.creation.box(bounds=[[-6, -6, 0], [6, 6, 30]]),
-                                  trimesh.creation.box(bounds=[[-6, -1, 0], [30, 1, 30]])])
-    free = S.best_orientation(part, bed_min=0.0)
-    areas = []
-    for r in S.candidate_orientations():
-        m = part.copy()
-        if r is not None:
-            m.apply_transform(r)
-        areas.append(S.overhang_report(m)["bed_area"])
-    asked = max(areas) - 1.0
-    got = S.best_orientation(part, bed_min=asked)
-    assert got[2]["bed_area"] >= asked > 0
-    assert S.best_orientation(part, bed_min=1e9)[0] == free[0]     # none reaches it: the best score is kept
+    # the widest side puts the peg upright, which costs more than the wider first layer gains
+    block, peg = trimesh.creation.box((10, 12, 14)), [(1.0, 0.0, 0.0)]
+    free = S.best_orientation(block, peg, bed_min=0.0)
+    assert free[2]["bed_area"] == pytest.approx(140)
+    assert S.best_orientation(block, peg, bed_min=160.0)[2]["bed_area"] == pytest.approx(168)
+    assert S.best_orientation(block, peg, bed_min=1e9)[0] == free[0]     # none reaches it: the best score is kept
 
 
 def test_a_hollow_part_comes_back_whole_from_the_flat_round_trip():
