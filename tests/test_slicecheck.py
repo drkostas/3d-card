@@ -610,6 +610,16 @@ def test_gcode_that_lays_no_line_is_refused_and_not_read_as_clean():
                 read(text)
 
 
+def test_empty_layers_after_a_purge_line_are_refused_and_not_read_as_clean():
+    from card3d import cutout
+    empty = "G1 X0 Y0\nG1 X50 E9\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nG1 X1 Y1\nG1 E0.8 F1800\n" \
+            "; CHANGE_LAYER\n; Z_HEIGHT: 0.4\nG1 X3 Y1\n"
+    for read in (SC.toolpath, SC.in_air, SC.overhangs, SC.travels, SC.cross_travel, cutout.layer_seconds):
+        with pytest.raises(ValueError, match="every layer of this G-code is empty"):
+            read(empty)
+    assert SC.toolpath(empty + "G1 X9 Y1 E.4\n")[0][-1][0] == 0.4                # one line is enough
+
+
 def test_a_reset_with_no_letters_sets_the_running_total_to_zero():
     head = "M82\nG92 E0\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X0 Y0\nG1 X10 Y0 E1\n"
     whole = SC.toolpath(head + "G1 X10 Y10 E2\nG1 X0 Y10 E3\n")

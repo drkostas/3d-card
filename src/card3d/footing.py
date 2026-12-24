@@ -82,6 +82,11 @@ def _cut(mesh, z):
                 turn = np.sum(ring[:-1, 0] * ring[1:, 1] - ring[1:, 0] * ring[:-1, 1])
                 edges.append((ring[k] + ring[k + 1]) / 2.0)
                 edges.append(left if turn > 0 else -left)       # the way into the outline
+    if mesh.is_winding_consistent:
+        crossing = len(polys) > 1 and len(shapely.STRtree(polys).query(polys, predicate="overlaps")[0]) > 0
+        met = _where_walls_meet(mesh, lines[:, :, :2], faces, crossing)
+        if met is not None:
+            return met
     if not polys:
         return Polygon()
     if len(polys) == 1:
@@ -112,6 +117,42 @@ def _cut(mesh, z):
     for i, p in enumerate(polys):
         if sum(1 if solid[j] else -1 for j in (*inside[i], i)) > 0:
             kept.append(p.difference(unary_union(next_in[i])) if next_in[i] else p)
+    return unary_union(kept)
+
+
+def _where_walls_meet(mesh, segments, faces, crossing):
+    """The cross-section when the walls of two bodies cross (`crossing`) or lie on each other, or None
+    when no walls do, or when a body is inside out.
+
+    An outline is then no longer wholly inside or outside another, and two walls in one place are one
+    outline. So every piece of the plane is judged by itself: walking in from far away, each wall
+    crossed is a step into a body or out of one, and the piece is solid when it is still inside one."""
+    merged = trimesh.grouping.unique_rows(segments.reshape(-1, 2), digits=6)
+    points, ends = segments.reshape(-1, 2)[merged[0]], merged[1].reshape(-1, 2)
+    real = ends[:, 0] != ends[:, 1]
+    ends, segments = ends[real], points[ends[real]]
+    low, high = np.sort(ends, axis=1).astype(np.int64).T
+    if not crossing and len(np.unique(low * len(points) + high)) == len(ends):
+        return None
+    # each wall runs with the material on its left. From the corners, because a mesh can carry face
+    # normals from before it was turned over
+    t = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[faces[real]]]
+    out = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])[:, :2] * (-1.0 if mesh.volume < 0 else 1.0)
+    along = segments[:, 1] - segments[:, 0]
+    back = along[:, 1] * out[:, 0] - along[:, 0] * out[:, 1] < 0
+    a = np.where(back[:, None], segments[:, 1], segments[:, 0])
+    b = np.where(back[:, None], segments[:, 0], segments[:, 1])
+    pieces = shapely.get_parts(shapely.polygonize([shapely.unary_union(shapely.linestrings(segments))]))
+    kept = []
+    for piece in pieces:
+        x, y = shapely.get_coordinates(piece.representative_point())[0]
+        up, down = (a[:, 1] <= y) & (b[:, 1] > y), (b[:, 1] <= y) & (a[:, 1] > y)
+        side = (b[:, 0] - a[:, 0]) * (y - a[:, 1]) - (x - a[:, 0]) * (b[:, 1] - a[:, 1])
+        depth = int(np.sum(up & (side > 0))) - int(np.sum(down & (side < 0)))
+        if depth < 0:
+            return None
+        if depth:
+            kept.append(piece)
     return unary_union(kept)
 
 

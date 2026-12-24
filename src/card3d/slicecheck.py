@@ -90,16 +90,21 @@ def _readable(gcode: str) -> str:
     The readers find a layer by its `; CHANGE_LAYER` line. G-code that marks its layers in another way
     (`;LAYER_CHANGE`, `;LAYER:0`) has none, and every reading of it came back empty, which looks the
     same as a clean slice, so it raises `ValueError`. So does a text in which no move lays a line (an
-    empty file, or one cut off in the start code).
+    empty file, or one cut off in the start code), and one whose only lines come before the first layer
+    (the purge line of the start code).
 
     After `M82` the E value is the filament's running total and not the filament of one move. Each E
     is then written as what its own move pushes, following the resets (`G92 E0`), and the rest of the
     text is unchanged."""
-    if not re.search(r"^G[123] [^;\n]*\bE[\d.]*[1-9]", gcode, re.M):
+    lays = re.compile(r"^G[123] (?=[^;\n]*\b[XYIJ])[^;\n]*\bE[\d.]*[1-9]", re.M)
+    if not lays.search(gcode):
         raise ValueError("no move in this G-code lays a line, so there is no slice in it to read")
     if "; CHANGE_LAYER" not in gcode:
         raise ValueError("this G-code has no '; CHANGE_LAYER' lines, so its layers cannot be read. "
                          "Bambu Studio and OrcaSlicer write them for a Bambu Lab printer")
+    if not lays.search(gcode, gcode.index("; CHANGE_LAYER")):
+        raise ValueError("no move after the first '; CHANGE_LAYER' lays a line, so every layer of this "
+                         "G-code is empty")
     if not re.search(r"^M82\b", gcode, re.M):
         return gcode
     out, absolute, at = [], False, 0.0

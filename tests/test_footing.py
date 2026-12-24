@@ -341,6 +341,36 @@ def test_a_pin_inside_a_block_is_not_read_as_a_hole():
     assert F.footing(inside_out)["area_mm2"] == want                        # its hole is still a hole
 
 
+def _bored(x, y):
+    return trimesh.boolean.difference([trimesh.creation.box((x, y, 10)),
+                                       trimesh.creation.cylinder(3, 40, sections=64)])
+
+
+def test_walls_that_cross_or_lie_on_each_other_are_read_piece_by_piece():
+    pin = trimesh.creation.cylinder(3, 10, sections=64)
+    bore = F._cut(pin, 0.4).area
+    turned = pin.copy().apply_transform(trimesh.transformations.rotation_matrix(0.05, [0, 0, 1]))
+    crossed = trimesh.util.concatenate([_bored(40, 10), _bored(10, 40)])
+    inside_out = crossed.copy()
+    inside_out.invert()
+    solid = trimesh.creation.box((10, 40, 10))
+    for name, mesh, want in (
+            ("two bars with one bore", crossed, 700 - bore),
+            ("the same, inside out", inside_out, 700 - bore),
+            ("a bar over the bore of another", trimesh.util.concatenate([_bored(40, 10), solid]), 700),
+            ("a pin that fills its bore", trimesh.util.concatenate([_bored(20, 20), pin]), 400),
+            ("a filling pin, turned a little", trimesh.util.concatenate([_bored(20, 20), turned]), 400),
+            ("one body twice", trimesh.util.concatenate([_bored(20, 20), _bored(20, 20)]), 400 - bore)):
+        assert abs(F._cut(mesh, 0.4).area - want) < 0.05, name
+
+
+def test_rings_that_touch_in_a_row_keep_their_holes():
+    rings = [trimesh.creation.annulus(1 + 0.05 * i, 3, 4, sections=128).apply_translation((6 * i - 27, -8, 0))
+             for i in range(10)]
+    want = sum(F._cut(r, -1.0).area for r in rings)
+    assert abs(F._cut(trimesh.util.concatenate(rings), -1.0).area - want) < 0.05
+
+
 def test_a_hollow_with_a_ball_in_it_is_cut_as_a_ring_and_a_disc():
     wall = trimesh.creation.box((20, 20, 20))
     hollow = trimesh.creation.box((10, 10, 10))
