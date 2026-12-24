@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.24.1
+
+Two readings that 0.24.0 left wrong. Each has a test that fails on 0.24.0.
+
+- **`footing` reads bodies whose walls cross or lie on each other.** Two crossed bars with one bore through both read as if the bore was filled (700 mm2 for 671.8), and a pin that fills its bore exactly read as a hole (371.8 mm2 for 400). In a row of rings that touch, some holes read as filled. Such a cut is now judged piece by piece, from the direction of the walls. Any other cut is read as before.
+- **`slicecheck` refuses G-code whose layers are all empty.** With a purge line before the first layer and nothing after it, `in_air` and the other readers answered a clean slice. They now raise `ValueError`.
+
 ## 0.24.0
 
 Readings that looked clean when nothing had been read, and a few parts that were read wrongly. Each has a test that fails on 0.23.0.
