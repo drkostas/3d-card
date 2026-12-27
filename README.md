@@ -102,6 +102,12 @@ The skill gives Claude the whole procedure we used, in order. It starts with mea
 - The round trip proves the gates can be cut in the model. Gate size still depends on your material and cutters, so print one card before printing many.
 - The clearances are from one printer and PLA.
 
+## Related projects
+
+- [3d-base](https://github.com/drkostas/3d-base) draws pictures of 3D meshes without a display and checks exported STL files.
+- [3d-review](https://github.com/drkostas/3d-review) is a web page and a set of checks for reviewing a 3D design together with an AI assistant.
+- [bambu.local](https://github.com/drkostas/bambu.local) reads a Bambu Lab printer and puts files on it over the local network.
+
 ## Development
 
 ```bash
